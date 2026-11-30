@@ -22,8 +22,8 @@ class AspectSentimentAnalyzer:
         if not columns:
             raise ValueError("No topic columns supplied.")
         values = frame[columns].apply(pd.to_numeric, errors="raise")
-        if values.isna().any().any() or (values < 0).any().any():
-            raise ValueError("Topic weights must be nonnegative and nonmissing.")
+        if not np.isfinite(values.to_numpy()).all() or (values < 0).any().any():
+            raise ValueError("Topic weights must be finite and nonnegative.")
         if (values.sum(axis=1) <= 0).any():
             raise ValueError("Every review must have an assigned topic.")
         result = frame.copy()
@@ -203,7 +203,13 @@ class AspectSentimentAnalyzer:
         Returns:
             DataFrame ranking topics by their association with negative reviews
         """
-        negative_reviews = topic_dist_df[topic_dist_df['rating'] <= threshold_stars]
+        if threshold_stars not in (1, 2, 3, 4, 5):
+            raise ValueError("threshold_stars must be an integer from 1 to 5.")
+        ratings = pd.to_numeric(topic_dist_df["rating"], errors="raise")
+        if not np.isfinite(ratings).all() or not ratings.isin([1, 2, 3, 4, 5]).all():
+            raise ValueError("Ratings must be integer values from 1 to 5.")
+        negative_mask = ratings <= threshold_stars
+        negative_reviews = topic_dist_df[negative_mask]
 
         def wilson(count, total):
             if not total:
@@ -235,7 +241,7 @@ class AspectSentimentAnalyzer:
             )
             inside = topic_dist_df[topic_col] > 0.05
             n_in, n_out = int(inside.sum()), int((~inside).sum())
-            neg = topic_dist_df['rating'] <= threshold_stars
+            neg = negative_mask
             in_count, out_count = int((neg & inside).sum()), int((neg & ~inside).sum())
             p_in = in_count / n_in if n_in else np.nan
             p_out = out_count / n_out if n_out else np.nan
@@ -269,6 +275,10 @@ class AspectSentimentAnalyzer:
                 ),
                 'difference_ci_lower': diff_low,
                 'difference_ci_upper': diff_high,
+                'inference_scope': (
+                    "sample only; interval assumes independent observations and "
+                    "does not adjust for rating-stratified sampling or model fitting"
+                ),
                 'impact_score': (
                     avg_topic_prominence * pct_negative_with_topic
                 )

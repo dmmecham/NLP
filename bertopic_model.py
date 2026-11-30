@@ -42,6 +42,7 @@ class BERTopicModel:
         self.embedding_texts = None
         self.model = None
         self._sentence_model = None
+        self.training_num_topics = None
 
     def _get_sentence_model(self):
         if self._sentence_model is None:
@@ -139,6 +140,7 @@ class BERTopicModel:
             texts,
             self.embeddings
         )
+        self.training_num_topics = num_topics
 
         print("BERTopic training complete!")
 

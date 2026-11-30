@@ -54,8 +54,6 @@ class TextPreprocessor:
             "two",
             "get",
             "got",
-            "work",
-            "use",
         })
 
         # Retain negation because it can change the meaning of a review.
@@ -202,9 +200,7 @@ class TextPreprocessor:
                 lemmatized.append(token)
                 continue
             # Remove surface stopwords before noun lemmatization (was -> wa).
-            if len(token) <= 2 or (
-                token in self.stop_words and token not in {"work", "use"}
-            ):
+            if len(token) <= 2 or token in self.stop_words:
                 continue
             token = self.lemmatizer.lemmatize(token, pos="n")
             token = self.lemmatizer.lemmatize(token, pos="v")
@@ -228,22 +224,8 @@ class TextPreprocessor:
         Output is a list of normalized tokens suitable for constructing
         a Gensim dictionary and bag-of-words corpus.
         """
-        normalized = self._remove_html_and_urls(text)
-        result = []
-        for sentence in re.split(r"[.!?;]+", normalized):
-            tokens = self.tokenize_and_lemmatize(self.clean_text(sentence))
-            negated = False
-            for token in tokens:
-                if token in {"not", "no", "nor", "never"}:
-                    negated = True
-                elif negated:
-                    result.append(f"not_{token}")
-                    negated = False
-                elif token not in self.stop_words:
-                    result.append(token)
-            if negated:
-                result.append("not")
-        return result
+        tokens = self.tokenize_and_lemmatize(self.clean_text(text))
+        return self.remove_stopwords(tokens)
 
     def preprocess_bertopic(self, text: str) -> str:
         """

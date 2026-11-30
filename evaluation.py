@@ -113,14 +113,66 @@ class ModelEvaluator:
     """Evaluates and compares LDA and BERTopic models."""
 
     @staticmethod
+    def select_topic_counts(comparison, mode="independent", models=("lda", "bertopic")):
+        """Rank eligible candidates on coherence, descriptor diversity and minimum size."""
+        if mode not in {"independent", "matched"}:
+            raise ValueError("selection mode must be 'independent' or 'matched'.")
+        if not models or not set(models).issubset({"lda", "bertopic"}):
+            raise ValueError("models must contain 'lda' and/or 'bertopic'.")
+        if mode == "matched" and set(models) != {"lda", "bertopic"}:
+            raise ValueError("Matched selection requires both models.")
+        ranked = comparison.copy()
+        for model in ("lda", "bertopic"):
+            metrics = [f"{model}_coherence", f"{model}_diversity",
+                       f"{model}_min_topic_size"]
+            values = ranked[metrics].apply(pd.to_numeric, errors="raise")
+            eligible = (np.isfinite(values).all(axis=1)
+                        & (ranked[f"{model}_actual_topics"] == ranked["num_topics"])
+                        & (values[f"{model}_min_topic_size"] > 0))
+            ranked[f"{model}_eligible"] = eligible
+        if mode == "matched":
+            eligible = ranked["lda_eligible"] & ranked["bertopic_eligible"]
+            ranked["lda_eligible"] = eligible
+            ranked["bertopic_eligible"] = eligible
+        selections = {}
+        for model in ("lda", "bertopic"):
+            eligible = ranked[f"{model}_eligible"]
+            if not eligible.any():
+                if model in models:
+                    raise ValueError(f"No eligible {model} topic-count candidates; inspect the sweep.")
+                ranked[f"{model}_selection_score"] = np.nan
+                continue
+            metrics = [f"{model}_coherence", f"{model}_diversity",
+                       f"{model}_min_topic_size"]
+            ranked[f"{model}_selection_score"] = np.nan
+            ranked.loc[eligible, f"{model}_selection_score"] = (
+                ranked.loc[eligible, metrics].rank(pct=True).mean(axis=1)
+            )
+            best = ranked.loc[eligible].sort_values(
+                [f"{model}_selection_score", "num_topics"], ascending=[False, True]
+            ).iloc[0]
+            selections[model] = int(best["num_topics"])
+        if mode == "matched":
+            candidates = ranked[ranked["lda_eligible"]].copy()
+            candidates["joint_score"] = (
+                candidates["lda_selection_score"] + candidates["bertopic_selection_score"]
+            ) / 2
+            best = candidates.sort_values(
+                ["joint_score", "num_topics"], ascending=[False, True]
+            ).iloc[0]
+            selections = {"lda": int(best["num_topics"]), "bertopic": int(best["num_topics"])}
+        return selections, ranked
+
+    @staticmethod
     def topic_quality(topics, distribution, redundancy_threshold=0.5):
         """Top-descriptor diversity, pairwise Jaccard redundancy and sizes."""
         words = [set(str(term[0]).lower() for term in terms if term[0])
                  for terms in topics.values()]
-        descriptor_words = [str(term[0]).lower().split()
-                            for terms in topics.values() for term in terms if term[0]]
-        total = sum(len(parts) for parts in descriptor_words)
-        unique = len({word for parts in descriptor_words for word in parts})
+        descriptors = [str(term[0]).lower().strip()
+                       for terms in topics.values() for term in terms if term[0]]
+        descriptor_words = [descriptor.split() for descriptor in descriptors]
+        total_words = sum(len(parts) for parts in descriptor_words)
+        unique_words = len({word for parts in descriptor_words for word in parts})
         pairs = []
         ids = list(topics)
         for i in range(len(words)):
@@ -131,15 +183,17 @@ class ModelEvaluator:
                     pairs.append((ids[i], ids[j], similarity))
         sizes = {topic_id: int((distribution[f"topic_{topic_id}"] > 0).sum())
                  for topic_id in ids}
-        return {"diversity": unique / total if total else np.nan,
+        return {"diversity": len(set(descriptors)) / len(descriptors) if descriptors else np.nan,
+                "descriptor_count": len(descriptors),
+                "word_diversity": unique_words / total_words if total_words else np.nan,
                 "redundant_pairs": pairs, "topic_sizes": sizes,
                 "redundancy_jaccard_threshold": redundancy_threshold}
 
     @staticmethod
     def topic_stability(first, second):
         """Mean optimally matched Jaccard similarity, penalizing unmatched topics."""
-        left = [set(term[0] for term in terms) for terms in first.values()]
-        right = [set(term[0] for term in terms) for terms in second.values()]
+        left = [set(term[0] for term in terms if term[0]) for terms in first.values()]
+        right = [set(term[0] for term in terms if term[0]) for terms in second.values()]
         if not left or not right:
             raise ValueError("Both runs must contain topics.")
         similarities = np.array([
@@ -176,6 +230,7 @@ class ModelEvaluator:
         ).reset_index(drop=True)
         for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
             worksheet[f"score_{criterion}"] = np.nan
+        worksheet["topic_type"] = ""
         return worksheet, key
 
     @staticmethod
@@ -223,12 +278,31 @@ class ModelEvaluator:
                 "exact_agreement": rows["agreement"].mean() if len(rows) else np.nan,
                 "mean_absolute_difference": rows["absolute_difference"].mean() if len(rows) else np.nan,
             })
+        categories = {"product_category", "product_feature", "product_deficiency",
+                      "generic_sentiment", "unrelated", "mixed"}
+        classified = []
+        for frame in (first, second):
+            labels = frame[["blind_id", "topic_type"]].dropna().copy()
+            labels["topic_type"] = labels["topic_type"].astype(str).str.strip()
+            labels = labels[labels["topic_type"] != ""]
+            if not labels["topic_type"].isin(categories).all():
+                raise ValueError(f"topic_type must be one of {sorted(categories)}.")
+            if (labels.groupby("blind_id")["topic_type"].nunique() > 1).any():
+                raise ValueError("Conflicting topic_type labels for a topic.")
+            classified.append(labels.drop_duplicates("blind_id"))
+        types = classified[0].merge(classified[1], on="blind_id", suffixes=("_1", "_2"))
+        types["agreement"] = types["topic_type_1"] == types["topic_type_2"]
+        summary.append({"criterion": "topic_type", "total_topics": total_topics,
+                        "paired_topics": len(types), "unpaired_topics": total_topics - len(types),
+                        "exact_agreement": types["agreement"].mean() if len(types) else np.nan,
+                        "mean_absolute_difference": np.nan})
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
         detail.to_csv(destination / "human_score_details.csv", index=False)
         detail.loc[detail["agreement"] == False].to_csv(
             destination / "human_disagreements.csv", index=False
         )
+        types.to_csv(destination / "human_topic_types.csv", index=False)
         pd.DataFrame(summary).to_csv(destination / "human_agreement.csv", index=False)
         return detail, pd.DataFrame(summary)
 
@@ -656,13 +730,16 @@ class ModelEvaluator:
         report.append("BERTopic:")
         report.append(f"  Topic Count: {bertopic_topic_count or 'N/A'}")
         report.append(f"  Coherence: {fmt(bertopic_coherence)}")
+        if lda_topic_count != bertopic_topic_count:
+            report.append("  Topic counts differ; use matched-count sweep rows for controlled comparisons.")
         for label, results in (("LDA", lda_results), ("BERTopic", bertopic_results)):
             quality = results.get("topic_quality")
             if quality:
                 report.append(
                     f"{label} diversity: {fmt(quality['diversity'])}; "
                     f"near-duplicate pairs: {len(quality['redundant_pairs'])}; "
-                    f"mean seed stability: {fmt(results.get('stability'))}"
+                    f"mean keyword stability: {fmt(results.get('stability'))}; "
+                    f"mean assignment ARI: {fmt(results.get('assignment_ari'))}"
                 )
                 report.append(f"  Topic sizes: {quality['topic_sizes']}")
 
@@ -753,6 +830,14 @@ class ModelEvaluator:
 
         # Negative drivers
         add_section("NEGATIVE RATING ASSOCIATIONS (NOT CAUSAL)")
+        report.append(
+            "Rates, prevalence, and intervals describe the analyzed sample. "
+            "Rating-balanced sampling changes these quantities; intervals do not "
+            "adjust for the sampling design or model fitting."
+        )
+        report.append(
+            "Topics are not confirmed product defects; use independent human topic-type assessments."
+        )
 
         for label, results in (
             ("LDA", lda_results),

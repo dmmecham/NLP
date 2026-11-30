@@ -72,8 +72,8 @@ class LDAPreprocessingTests(unittest.TestCase):
             "It was used and was working. Batteries were charging."
         )
         self.assertNotIn("wa", tokens)
-        self.assertNotIn("work", tokens)
-        self.assertNotIn("use", tokens)
+        self.assertIn("work", tokens)
+        self.assertIn("use", tokens)
         self.assertIn("battery", tokens)
         self.assertIn("charge", tokens)
 
@@ -81,9 +81,21 @@ class LDAPreprocessingTests(unittest.TestCase):
         tokens = self.preprocessor.preprocess_lda(
             "It doesn't work. I can't use it. No battery life; never charges."
         )
-        self.assertEqual(tokens, ["not_work", "not_use", "not_battery", "life", "not_charge"])
+        self.assertEqual(tokens, ["not", "work", "not", "use", "no", "battery", "life", "never", "charge"])
         self.assertEqual(self.preprocessor.preprocess_lda("Not. Battery works."),
-                         ["not", "battery"])
+                         ["not", "battery", "work"])
+
+    def test_negation_never_skips_stopwords_to_attach_to_unrelated_nouns(self):
+        examples = ["This is not what the cable needs.",
+                    "Not the charger, but the cable is broken.",
+                    "I do not like it, the cable is fine.",
+                    "Not only the cable but also the charger."]
+        for text in examples:
+            with self.subTest(text=text):
+                tokens = self.preprocessor.preprocess_lda(text)
+                self.assertIn("not", tokens)
+                self.assertNotIn("not_cable", tokens)
+                self.assertTrue(all(not token.startswith("not_") for token in tokens))
 
 
 if __name__ == "__main__":

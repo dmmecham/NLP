@@ -32,6 +32,8 @@ class LDATopicModel:
 
         self.workers = workers
         self.random_state = random_state
+        self.training_passes = 10
+        self.candidate_models = {}
 
         # Keep track of which documents produced the current dictionary
         # and corpus. This prevents accidentally reusing stale data.
@@ -69,7 +71,6 @@ class LDATopicModel:
         Create the dictionary and corpus if the input documents have changed.
         """
         reviews = self._validate_reviews(tokenized_reviews)
-
         if (
             self._prepared_reviews is None
             or reviews != self._prepared_reviews
@@ -89,6 +90,7 @@ class LDATopicModel:
         of documents are filtered out.
         """
         reviews = self._validate_reviews(tokenized_reviews)
+        self.candidate_models = {}
 
         self.dictionary = corpora.Dictionary(reviews)
 
@@ -140,7 +142,14 @@ class LDATopicModel:
 
         print(f"Training LDA with {num_topics} topics...")
 
-        self.model = models.LdaMulticore(
+        self.model = self._fit_model(num_topics, passes)
+        self.training_passes = passes
+
+        print("LDA training complete!")
+        return self.model
+
+    def _fit_model(self, num_topics, passes):
+        return models.LdaMulticore(
             corpus=self.corpus,
             id2word=self.id2word,
             num_topics=num_topics,
@@ -150,9 +159,6 @@ class LDATopicModel:
             minimum_probability=0.0,
             per_word_topics=True
         )
-
-        print("LDA training complete!")
-        return self.model
 
     def calculate_coherence(self, evaluation_corpus=None, top_n=10) -> float:
         """Calculate U_Mass coherence for the currently trained model."""
@@ -223,6 +229,9 @@ class LDATopicModel:
         self.coherence_scores = {}
         self.coherence_audits = {}
         self.topic_count_quality = {}
+        self.candidate_models = {}
+        self.candidate_passes = passes
+        self.candidate_config = (self.random_state, self.workers, passes)
 
         print(
             "Optimizing topic count in range "
@@ -232,15 +241,8 @@ class LDATopicModel:
         for num_topics in topic_counts:
             print(f"  Testing {num_topics} topics...")
 
-            candidate_model = models.LdaMulticore(
-                corpus=self.corpus,
-                id2word=self.id2word,
-                num_topics=num_topics,
-                random_state=self.random_state,
-                passes=passes,
-                workers=self.workers,
-                minimum_probability=0.0
-            )
+            candidate_model = self._fit_model(num_topics, passes)
+            self.candidate_models[num_topics] = candidate_model
 
             if evaluation_corpus is None:
                 evaluation_corpus = SharedCoherenceCorpus(
@@ -253,11 +255,8 @@ class LDATopicModel:
             self.coherence_audits[num_topics] = audit
             evaluation_corpus.report_audit(f"LDA ({num_topics} topics)", audit)
             self.coherence_scores[num_topics] = score
-            assignments = [
-                max(candidate_model.get_document_topics(bow, minimum_probability=0.0),
-                    key=lambda pair: pair[1])[0]
-                for bow in self.corpus
-            ]
+            distributions = self._infer_corpus(candidate_model, self.corpus, self.random_state)
+            assignments = [max(doc, key=lambda pair: pair[1])[0] for doc in distributions]
             distribution = pd.DataFrame({
                 f"topic_{topic_id}": [int(topic == topic_id) for topic in assignments]
                 for topic_id in terms
@@ -322,6 +321,15 @@ class LDATopicModel:
             minimum_probability=0.0
         )
 
+    @staticmethod
+    def _infer_corpus(model, corpus, seed):
+        state = model.random_state
+        model.random_state = np.random.RandomState(seed)
+        try:
+            return [model.get_document_topics(bow, minimum_probability=0.0) for bow in corpus]
+        finally:
+            model.random_state = state
+
     def get_review_topic_distribution(
         self,
         df: pd.DataFrame
@@ -343,8 +351,9 @@ class LDATopicModel:
 
         results = []
 
-        for idx, row in df.iterrows():
-            doc_topics = self.get_document_topics(row["tokens"])
+        bows = [self.dictionary.doc2bow(tokens) for tokens in df["tokens"]]
+        distributions = self._infer_corpus(self.model, bows, self.random_state)
+        for (idx, row), doc_topics in zip(df.iterrows(), distributions):
 
             doc_dict = {
                 f"topic_{topic_id}": float(weight)
@@ -410,6 +419,7 @@ class LDATopicModel:
         # Gensim model files do not necessarily contain the original corpus.
         self.corpus = None
         self._prepared_reviews = None
+        self.candidate_models = {}
 
         print(f"Model loaded from {path}")
         return self.model

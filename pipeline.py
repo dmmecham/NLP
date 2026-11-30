@@ -7,6 +7,10 @@ Runs complete end-to-end analysis with both LDA and BERTopic.
 from typing import Dict, Optional, Tuple
 from pathlib import Path
 import json
+import hashlib
+import platform
+import subprocess
+from importlib import metadata
 from itertools import combinations
 
 import numpy as np
@@ -19,6 +23,7 @@ from sentiment_analysis import AspectSentimentAnalyzer
 from data_loader import AmazonReviewsDataLoader
 from evaluation import ModelEvaluator, SharedCoherenceCorpus
 from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.metrics import adjusted_rand_score
 
 
 class AspectSentimentPipeline:
@@ -42,6 +47,10 @@ class AspectSentimentPipeline:
         self.bertopic_sentiment = None
 
         self.coherence_comparison = None
+        self._bertopic_candidates = {}
+        self._bertopic_candidate_evaluations = {}
+        self._bertopic_candidate_signature = None
+        self._sweep_evaluation_corpus = None
 
     def load_data(
         self,
@@ -60,6 +69,7 @@ class AspectSentimentPipeline:
             self.df = AmazonReviewsDataLoader.create_demo_dataset(
                 num_samples=100
             )
+            self.dataset_selection = {"type": "synthetic_demo", "seed": 42, "size": 100}
         elif filepath:
             print(f"Loading reviews from {filepath}...")
             if sample_per_rating:
@@ -68,11 +78,15 @@ class AspectSentimentPipeline:
                 self.df, manifest = AmazonReviewsDataLoader.sample_complete_file(
                     filepath, samples_per_rating=sample_per_rating
                 )
+                self.dataset_selection = {"type": "rating_stratified", **manifest}
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 with (self.output_dir / "dataset_manifest.json").open("w", encoding="utf-8") as file:
                     json.dump(manifest, file, indent=2)
             else:
                 self.df = AmazonReviewsDataLoader.load_from_csv(filepath, nrows=nrows)
+                self.dataset_selection = {
+                    "type": "file", "source": str(Path(filepath).resolve()), "nrows": nrows
+                }
         else:
             raise ValueError(
                 "Either filepath or use_demo must be provided."
@@ -106,6 +120,11 @@ class AspectSentimentPipeline:
         self.evaluation_corpus = SharedCoherenceCorpus(
             self.df["text_cleaned"].tolist(), self.df["tokens"].tolist()
         )
+        self._bertopic_candidates = {}
+        self._bertopic_candidate_evaluations = {}
+        self._bertopic_candidate_signature = None
+        self._sweep_evaluation_corpus = None
+        self.lda_model.candidate_models = {}
 
         print("Sample preprocessed review:")
         idx = 0
@@ -162,6 +181,7 @@ class AspectSentimentPipeline:
             topic_range=valid_topic_counts,
             evaluation_corpus=self.evaluation_corpus
         )
+        self._sweep_evaluation_corpus = self.evaluation_corpus
         for count, audit in self.lda_model.coherence_audits.items():
             audit.to_csv(self.output_dir / f"lda_coherence_audit_{count}.csv", index=False)
 
@@ -173,7 +193,15 @@ class AspectSentimentPipeline:
 
         # Generate embeddings once; train() will reuse them for
         # each subsequent topic count.
-        self.bertopic_model.generate_embeddings(texts)
+        if (self.bertopic_model.embeddings is None
+                or self.bertopic_model.embedding_texts != texts):
+            self.bertopic_model.generate_embeddings(texts)
+        self._bertopic_candidates = {}
+        self._bertopic_candidate_evaluations = {}
+        self._bertopic_candidate_signature = (
+            tuple(texts), self.bertopic_model.random_state,
+            self.bertopic_model.embedding_model_name, self.bertopic_model.language
+        )
 
         for count in valid_topic_counts:
             print(f"\nEvaluating BERTopic with {count} topics...")
@@ -189,7 +217,11 @@ class AspectSentimentPipeline:
             )
 
             bertopic_scores[count] = score
+            self._bertopic_candidates[count] = self.bertopic_model.model
             topics = self.bertopic_model.get_topics(top_n=10)
+            self._bertopic_candidate_evaluations[count] = (
+                score, self.bertopic_model.coherence_audit.copy(), topics
+            )
             assignments = self.bertopic_model.model.topics_
             distribution = pd.DataFrame({
                 f"topic_{topic_id}": [int(topic == topic_id) for topic in assignments]
@@ -278,12 +310,20 @@ class AspectSentimentPipeline:
                 "Data not preprocessed. Call preprocess_data() first."
             )
 
-        self.lda_model.train(
-            self.df["tokens"].tolist(),
-            num_topics=num_topics
-        )
-
-        self.lda_coherence = self.lda_model.calculate_coherence(self.evaluation_corpus)
+        if (num_topics in self.lda_model.candidate_models
+                and self._sweep_evaluation_corpus is self.evaluation_corpus
+                and self.lda_model._prepared_reviews == self.df["tokens"].tolist()
+                and self.lda_model.candidate_config == (
+                    self.lda_model.random_state, self.lda_model.workers, 10
+                )):
+            self.lda_model.model = self.lda_model.candidate_models[num_topics]
+            self.lda_model.training_passes = self.lda_model.candidate_passes
+            self.lda_coherence = self.lda_model.coherence_scores[num_topics]
+            self.lda_model.coherence_audit = self.lda_model.coherence_audits[num_topics]
+            print(f"Reusing LDA sweep candidate with {num_topics} topics.")
+        else:
+            self.lda_model.train(self.df["tokens"].tolist(), num_topics=num_topics)
+            self.lda_coherence = self.lda_model.calculate_coherence(self.evaluation_corpus)
         self.lda_model.coherence_audit.to_csv(
             self.output_dir / "lda_coherence_audit.csv", index=False
         )
@@ -317,10 +357,17 @@ class AspectSentimentPipeline:
 
         texts = self.df["text_cleaned"].tolist()
 
-        self.bertopic_model.train(
-            texts,
-            num_topics=num_topics
-        )
+        signature = (tuple(texts), self.bertopic_model.random_state,
+                     self.bertopic_model.embedding_model_name, self.bertopic_model.language)
+        reused_candidate = (num_topics in self._bertopic_candidates
+                and self._sweep_evaluation_corpus is self.evaluation_corpus
+                and self._bertopic_candidate_signature == signature)
+        if reused_candidate:
+            self.bertopic_model.model = self._bertopic_candidates[num_topics]
+            self.bertopic_model.training_num_topics = num_topics
+            print(f"Reusing BERTopic sweep candidate with {num_topics} topics.")
+        else:
+            self.bertopic_model.train(texts, num_topics=num_topics)
 
         # Compare representations on the same fitted clusters and corpus.
         self.bertopic_model.model.update_topics(
@@ -339,17 +386,23 @@ class AspectSentimentPipeline:
                 stop_words="english", ngram_range=(1, 2)
             )
         )
-        self.bertopic_coherence = self.bertopic_model.calculate_coherence(
-            self.evaluation_corpus, label="BERTopic after representation filtering"
-        )
+        self.bertopic_topics = self.bertopic_model.get_topics(top_n=10)
+        if (reused_candidate
+                and self.bertopic_topics == self._bertopic_candidate_evaluations[num_topics][2]):
+            self.bertopic_coherence, audit, _ = self._bertopic_candidate_evaluations[num_topics]
+            self.bertopic_model.coherence_audit = audit.copy()
+            self.evaluation_corpus.report_audit(
+                "BERTopic after representation filtering (reused)", audit
+            )
+        else:
+            self.bertopic_coherence = self.bertopic_model.calculate_coherence(
+                self.evaluation_corpus, label="BERTopic after representation filtering"
+            )
         after_audit = self.bertopic_model.coherence_audit.copy()
         after_audit.to_csv(
             self.output_dir / "bertopic_coherence_audit.csv", index=False
         )
 
-        self.bertopic_topics = self.bertopic_model.get_topics(
-            top_n=10
-        )
         comparison = []
         for representation, topics, score, audit in (
             ("before_stopword_filter_unigrams", before_topics, before_score, before_audit),
@@ -627,6 +680,45 @@ class AspectSentimentPipeline:
             results[name]["stability"] = stability.loc[
                 stability["model"] == name, "matched_jaccard"
             ].mean()
+            results[name]["assignment_ari"] = stability.loc[
+                stability["model"] == name, "assignment_ari"
+            ].mean()
+
+        topic_rows = []
+        representatives = []
+        for name, topics, sentiment, rep_dist in (
+            ("lda", lda_topics, self.lda_sentiment, lda_representatives),
+            ("bertopic", self.bertopic_topics, self.bertopic_sentiment,
+             self.bertopic_sentiment["topic_distribution"]),
+        ):
+            associations = sentiment["negative_drivers"].set_index("topic_id")
+            for topic_id, terms in topics.items():
+                row = {"model": name, "topic_id": topic_id,
+                       "keywords": ", ".join(term[0] for term in terms if term[0]),
+                       "topic_type": "unreviewed",
+                       "review_count": quality[name]["topic_sizes"][topic_id]}
+                if topic_id in associations.index:
+                    row.update(associations.loc[topic_id].to_dict())
+                    row["keywords"] = ", ".join(term[0] for term in terms if term[0])
+                topic_rows.append(row)
+            representatives.append(ModelEvaluator.build_topic_inspection_worksheet(
+                name, topics, rep_dist
+            ))
+        pd.DataFrame(topic_rows).to_csv(self.output_dir / "topic_summary.csv", index=False)
+        pd.concat(representatives, ignore_index=True).to_csv(
+            self.output_dir / "representative_reviews.csv", index=False
+        )
+        pd.DataFrame([
+            {"model": name, "topic_count": len(topics),
+             "coherence": results[name]["best_coherence"],
+             "descriptor_diversity": quality[name]["diversity"],
+             "word_diversity": quality[name]["word_diversity"],
+             "descriptor_count": quality[name]["descriptor_count"],
+             "redundant_pairs": len(quality[name]["redundant_pairs"]),
+             "mean_matched_jaccard": results[name]["stability"],
+             "mean_assignment_ari": results[name]["assignment_ari"]}
+            for name, topics in (("lda", lda_topics), ("bertopic", self.bertopic_topics))
+        ]).to_csv(self.output_dir / "comparison_summary.csv", index=False)
 
         # Save the one-star aspect comparison in one file.
         lda_one_star = (
@@ -663,6 +755,81 @@ class AspectSentimentPipeline:
 
         return results
 
+    def save_experiment_manifest(self):
+        """Record the input identity and the actual configuration of this run."""
+        root = Path(__file__).resolve().parent
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True,
+            capture_output=True, text=True
+        ).stdout.strip()
+        dirty = bool(subprocess.run(
+            ["git", "status", "--porcelain"], cwd=root, check=True,
+            capture_output=True, text=True
+        ).stdout.strip())
+        packages = ("numpy", "pandas", "scikit-learn", "scipy", "gensim", "nltk",
+                    "bertopic", "sentence-transformers", "umap-learn", "torch",
+                    "transformers", "kagglehub", "matplotlib", "seaborn")
+        versions = {}
+        for package in packages:
+            try:
+                versions[package] = metadata.version(package)
+            except metadata.PackageNotFoundError:
+                versions[package] = "not installed"
+        sample = self.df[["text", "rating"]].to_json(
+            orient="records", force_ascii=False
+        ).encode("utf-8")
+        manifest = {
+            "git_commit": commit, "git_worktree_dirty": dirty,
+            "source_sha256": {
+                name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                for name in ("pipeline.py", "data_loader.py", "preprocessing.py",
+                             "lda_model.py", "bertopic_model.py", "evaluation.py",
+                             "sentiment_analysis.py", "real_reviews.py", "requirements.txt")
+            },
+            "python": platform.python_version(), "dependencies": versions,
+            "dataset": self.dataset_selection,
+            "ordered_sample_sha256": hashlib.sha256(sample).hexdigest(),
+            "review_count": len(self.df),
+            "rating_counts": self.df["rating"].value_counts().sort_index().to_dict(),
+            "preprocessing": {
+                "lda_stopwords": sorted(self.preprocessor.stop_words),
+                "lda_negation": "standalone tokens; no inferred scope",
+                "lda_lemmatization": "nouns then verbs",
+                "bertopic": "light HTML/URL and whitespace normalization",
+            },
+            "selection": self.selection,
+            "models": {
+                "lda": {"num_topics": self.lda_model.model.num_topics,
+                        "random_state": self.lda_model.random_state,
+                        "workers": self.lda_model.workers,
+                        "passes": self.lda_model.training_passes,
+                        "minimum_probability": 0.0, "per_word_topics": True,
+                        "dictionary": {"no_below": 2, "no_above": 0.95,
+                                       "keep_n": 100000}},
+                "bertopic": {"num_topics_requested": self.bertopic_model.training_num_topics,
+                             "random_state": self.bertopic_model.random_state,
+                             "embedding_model": self.bertopic_model.embedding_model_name,
+                             "embedding_revision": "not pinned",
+                             "embedding_device": str(self.bertopic_model._sentence_model.device),
+                             "language": self.bertopic_model.language,
+                             "umap": {
+                                 name: getattr(self.bertopic_model.model.umap_model, name)
+                                 for name in ("n_neighbors", "n_components", "min_dist", "metric")
+                             },
+                             "kmeans_n_init": self.bertopic_model.model.hdbscan_model.n_init,
+                             "vectorizer_stop_words": self.bertopic_model.model.vectorizer_model.stop_words,
+                             "vectorizer_ngram_range": self.bertopic_model.model.vectorizer_model.ngram_range},
+            },
+            "evaluation": {"coherence": "u_mass", "top_n": 10,
+                           "corpus": "surface english-stopword unigrams/bigrams plus LDA tokens",
+                           "keyword_eligibility": "at least two distinct in-vocabulary terms per topic",
+                           "stability_seeds": [42, 43, 44],
+                           "assignment_stability": "adjusted Rand index",
+                           "negative_rating_max": 2},
+        }
+        with (self.output_dir / "experiment_manifest.json").open("w", encoding="utf-8") as file:
+            json.dump(manifest, file, indent=2)
+
     def measure_stability(self, seeds=(42, 43, 44)):
         """Retrain at fixed topic counts; compare all seed pairs by matched keywords."""
         if len(set(seeds)) < 2 or len(set(seeds)) != len(seeds):
@@ -670,16 +837,25 @@ class AspectSentimentPipeline:
         texts = self.df["text_cleaned"].tolist()
         tokens = self.df["tokens"].tolist()
         runs = {"lda": {}, "bertopic": {}}
+        assignments = {"lda": {}, "bertopic": {}}
         for seed in seeds:
             if seed == self.lda_model.random_state:
                 lda = self.lda_topics
+                lda_dist = self.lda_sentiment["topic_distribution"]
             else:
-                model = LDATopicModel(workers=1, random_state=seed)
-                model.train(tokens, num_topics=len(self.lda_topics))
+                model = LDATopicModel(workers=self.lda_model.workers, random_state=seed)
+                model.train(tokens, num_topics=len(self.lda_topics),
+                            passes=self.lda_model.training_passes)
                 lda = model.get_topics(num_words=10)
+                lda_dist = AspectSentimentAnalyzer.dominant_assignments(
+                    model.get_review_topic_distribution(self.df)
+                )
             runs["lda"][seed] = {topic["topic_id"]: topic["terms"] for topic in lda}
+            columns = sorted(c for c in lda_dist if c.startswith("topic_"))
+            assignments["lda"][seed] = lda_dist[columns].to_numpy().argmax(axis=1)
             if seed == self.bertopic_model.random_state:
                 bert = self.bertopic_topics
+                bert_assignment = self.bertopic_model.model.topics_
             else:
                 model = BERTopicModel(
                     embedding_model=self.bertopic_model.embedding_model_name,
@@ -688,14 +864,23 @@ class AspectSentimentPipeline:
                 model.embeddings = self.bertopic_model.embeddings
                 model.embedding_texts = self.bertopic_model.embedding_texts
                 model._sentence_model = self.bertopic_model._sentence_model
-                model.train(texts, num_topics=len(self.bertopic_topics))
+                model.train(texts, num_topics=self.bertopic_model.training_num_topics)
+                model.model.update_topics(
+                    texts, vectorizer_model=CountVectorizer(
+                        stop_words="english", ngram_range=(1, 2)
+                    )
+                )
                 bert = model.get_topics(top_n=10)
+                bert_assignment = model.model.topics_
             runs["bertopic"][seed] = bert
+            assignments["bertopic"][seed] = bert_assignment
         return pd.DataFrame([
             {"model": name, "seed_1": first, "seed_2": second,
              "matched_jaccard": ModelEvaluator.topic_stability(
                  models[first], models[second]
-             )}
+             ),
+             "assignment_ari": adjusted_rand_score(assignments[name][first],
+                                                   assignments[name][second])}
             for name, models in runs.items()
             for first, second in combinations(seeds, 2)
         ])
@@ -755,10 +940,13 @@ class AspectSentimentPipeline:
         self,
         filepath: str = None,
         use_demo: Optional[bool] = None,
-        num_topics: int = 10,
+        num_topics: Optional[int] = None,
         nrows: int = None,
         sample_per_rating: int = None,
-        optimize_lda: bool = False
+        optimize_lda: bool = False,
+        lda_num_topics: Optional[int] = None,
+        bertopic_num_topics: Optional[int] = None,
+        selection_mode: str = "independent",
     ):
         """
         Run the complete pipeline end-to-end.
@@ -766,8 +954,8 @@ class AspectSentimentPipeline:
         By default, use the provided CSV, or demo data if no path is given.
         Set use_demo explicitly to override this selection.
 
-        If optimize_lda is True, run an exploratory coherence sweep;
-        the final models still use num_topics.
+        With optimize_lda, use multi-metric selection unless explicitly overridden.
+        num_topics overrides both models; model-specific overrides take precedence.
         """
         if use_demo is None:
             use_demo = not bool(filepath)
@@ -793,13 +981,51 @@ class AspectSentimentPipeline:
             # Step 2: Preprocess data.
             self.preprocess_data()
 
-            # Step 3: Optionally produce an exploratory coherence sweep.
+            if selection_mode not in {"independent", "matched"}:
+                raise ValueError("selection_mode must be 'independent' or 'matched'.")
+
+            # Step 3: Sweep and select, unless explicit topic counts override it.
             if optimize_lda:
-                self.compare_topic_counts()
-                print("Coherence sweep is exploratory; final topic count remains "
-                      "fixed for quality and human assessment.")
-            lda_topic_count = num_topics
-            bertopic_topic_count = num_topics
+                comparison = self.compare_topic_counts()
+                explicit_lda = lda_num_topics if lda_num_topics is not None else num_topics
+                explicit_bert = bertopic_num_topics if bertopic_num_topics is not None else num_topics
+                if selection_mode == "matched":
+                    if explicit_lda is None:
+                        explicit_lda = explicit_bert
+                    if explicit_bert is None:
+                        explicit_bert = explicit_lda
+                if explicit_lda is None or explicit_bert is None:
+                    required_models = tuple(name for name, value in (
+                        ("lda", explicit_lda), ("bertopic", explicit_bert)
+                    ) if value is None)
+                    selected, rankings = ModelEvaluator.select_topic_counts(
+                        comparison, selection_mode, models=required_models
+                    )
+                    rankings.to_csv(self.output_dir / "topic_count_selection.csv", index=False)
+                else:
+                    selected = {}
+                lda_topic_count = explicit_lda if explicit_lda is not None else selected["lda"]
+                bertopic_topic_count = explicit_bert if explicit_bert is not None else selected["bertopic"]
+            else:
+                lda_topic_count = lda_num_topics if lda_num_topics is not None else (num_topics if num_topics is not None else 10)
+                bertopic_topic_count = bertopic_num_topics if bertopic_num_topics is not None else (num_topics if num_topics is not None else 10)
+                if selection_mode == "matched" and num_topics is None:
+                    if lda_num_topics is None:
+                        lda_topic_count = bertopic_topic_count
+                    if bertopic_num_topics is None:
+                        bertopic_topic_count = lda_topic_count
+            if selection_mode == "matched" and lda_topic_count != bertopic_topic_count:
+                raise ValueError("Matched comparison requires the same topic count for both models.")
+            if any(not isinstance(count, int) or count < 2
+                   for count in (lda_topic_count, bertopic_topic_count)):
+                raise ValueError("Selected topic counts must be integers of at least 2.")
+            self.selection = {"mode": selection_mode, "lda": lda_topic_count,
+                              "bertopic": bertopic_topic_count,
+                              "sweep": optimize_lda,
+                              "shared_override": num_topics,
+                              "lda_override": lda_num_topics,
+                              "bertopic_override": bertopic_num_topics}
+            print(f"Final topic counts: LDA={lda_topic_count}, BERTopic={bertopic_topic_count}")
 
             # Step 4: Train final models.
             self.train_lda(num_topics=lda_topic_count)
@@ -817,6 +1043,7 @@ class AspectSentimentPipeline:
 
             # Step 8: Generate visualizations.
             self.generate_visualizations()
+            self.save_experiment_manifest()
 
             print("\n" + "=" * 80)
             print("PIPELINE COMPLETE!")

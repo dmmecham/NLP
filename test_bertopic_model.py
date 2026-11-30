@@ -76,6 +76,21 @@ class BERTopicModelTest(unittest.TestCase):
                 pipeline.bertopic_model, "generate_embeddings", side_effect=set_embeddings
             ):
                 comparison = pipeline.compare_topic_counts(topic_range=[2, 3])
+                lda_candidate = pipeline.lda_model.candidate_models[2]
+                bert_candidate = pipeline._bertopic_candidates[3]
+                with patch.object(pipeline.lda_model, "train", side_effect=AssertionError("retrained")), \
+                        patch.object(pipeline.bertopic_model, "train", side_effect=AssertionError("retrained")):
+                    pipeline.train_lda(num_topics=2)
+                    pipeline.train_bertopic(num_topics=3)
+                self.assertIs(pipeline.lda_model.model, lda_candidate)
+                self.assertIs(pipeline.bertopic_model.model, bert_candidate)
+                lda_dist = pipeline.lda_model.get_review_topic_distribution(pipeline.df)
+                from sentiment_analysis import AspectSentimentAnalyzer
+                lda_hard = AspectSentimentAnalyzer.dominant_assignments(lda_dist)
+                self.assertEqual(
+                    [int(lda_hard[f"topic_{i}"].sum()) for i in range(2)],
+                    [pipeline.lda_model.topic_count_quality[2]["topic_sizes"][i] for i in range(2)],
+                )
             self.assertEqual(comparison["num_topics"].tolist(), [2, 3])
             self.assertTrue({"lda_diversity", "bertopic_diversity",
                              "lda_min_topic_size", "bertopic_max_topic_size"}
@@ -100,6 +115,8 @@ class BERTopicModelTest(unittest.TestCase):
             pipeline.coherence_comparison = None
             pipeline.lda_model = LDATopicModel()
             pipeline.bertopic_model = BERTopicModel()
+            pipeline._bertopic_candidates = {}
+            pipeline._bertopic_candidate_signature = None
             pipeline.bertopic_model.embeddings = np.tile(EMBEDDINGS, (3, 1))
             pipeline.bertopic_model.embedding_texts = texts
             pipeline.bertopic_model._sentence_model = TestEmbedder()
@@ -115,7 +132,11 @@ class BERTopicModelTest(unittest.TestCase):
                 pipeline.analyze_sentiment_lda()
                 pipeline.analyze_sentiment_bertopic()
                 results = pipeline.evaluate_and_compare()
-            self.assertEqual(len(pd.read_csv(Path(directory) / "topic_stability.csv")), 6)
+            stability = pd.read_csv(Path(directory) / "topic_stability.csv")
+            self.assertEqual(len(stability), 6)
+            self.assertTrue(stability["assignment_ari"].between(-1, 1).all())
+            self.assertTrue((stability.loc[stability["model"] == "bertopic",
+                                           "assignment_ari"] == 1).all())
             self.assertTrue((Path(directory) / "human_worksheet_1.csv").is_file())
             comparison = pd.read_csv(Path(directory) / "bertopic_representation_comparison.csv")
             self.assertEqual(set(comparison["representation"]), {

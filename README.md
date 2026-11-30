@@ -109,17 +109,25 @@ space and download time. Download errors are reported; the script never
 falls back to demo data.
 
 The script first runs the full 5, 7, 9, 11, 13, 15, 17, 19 topic-count
-sweep for both models and writes the metrics and audits to
-`results_electronics/`. It does not assume a final count. After reviewing
-coherence coverage, diversity and topic sizes, set `NLP_FINAL_TOPIC_COUNT`
-to a candidate and rerun the script to perform the full analysis (including
-the sweep). For example, in a Colab cell:
+sweep for both models, selects candidates using coherence, diversity and topic
+size, and runs the final analysis in `results_electronics/`. The automatic
+selection is exploratory, not proof of optimality. Review the metrics, audits,
+stability and human assessments before reporting conclusions. For example, to
+override the counts independently in Colab:
 
 ```python
 import os
-os.environ["NLP_FINAL_TOPIC_COUNT"] = "9"  # Replace with your reviewed choice.
+os.environ["NLP_LDA_TOPIC_COUNT"] = "7"       # Example only; review current results.
+os.environ["NLP_BERTOPIC_TOPIC_COUNT"] = "5"
 %run real_reviews.py
 ```
+
+For a controlled matched-count comparison set
+`NLP_TOPIC_SELECTION_MODE=matched`; optionally set `NLP_FINAL_TOPIC_COUNT`
+to a shared explicit count. Model-specific overrides take precedence over a
+shared override; conflicting counts are rejected in matched mode. Runs in a
+directory with existing human worksheets are rejected to protect annotations.
+Use a new output directory for subsequent comparisons.
 
 If Kaggle requires authentication or consent, accept the dataset's terms
 on its page and configure authentication as described in the
@@ -213,8 +221,18 @@ text,rating
 - `bertopic_representation_comparison.csv` - Before/after keywords and overall coherence on fixed clusters
 - `topic_quality.json` - Diversity, topic sizes and near-duplicate pairs
 - `topic_stability.csv` - Pairwise seed stability
+- `topic_count_selection.csv` - Candidate eligibility and multi-metric ranks
+- `experiment_manifest.json` - Dataset identity, code hashes, versions, seeds and settings
+- `comparison_summary.csv`, `topic_summary.csv`, `representative_reviews.csv` - Analysis tables
 - `human_worksheet_1.csv`, `human_worksheet_2.csv` - Independent blinded assessment sheets
 - `human_blinding_key.csv` - Model/topic lookup; keep hidden until both researchers finish
+
+The experiment manifest records the commit, dirty-worktree flag and hashes of
+the analysis source files, the ordered review-sample hash, model settings,
+seeds and installed package versions. It records that the transformer revision
+is **not pinned**: a model name alone does not guarantee identical downloaded
+weights. Record and pin the resolved model revision externally for a
+publication-grade replication.
 
 ### Evaluation protocol
 
@@ -248,10 +266,12 @@ one topic has fewer than two distinct retained descriptors (or a non-finite
 topic score); inspect the printed diagnostics and corresponding audit CSV.
 
 LDA removes surface stopwords before lemmatization to avoid artifacts such as
-`was` becoming `wa`. Generic unnegated `work` and `use` are excluded; a
-negation attaches to the next content token within the sentence, e.g.
-`not_work` or `not_battery`, rather than treating `not` as a common topic
-word. This is a simple local heuristic, not full linguistic negation scope.
+`was` becoming `wa`. It retains negation and verbs such as `work` and `use`
+as separate tokens; no `not_*` target is guessed after stopword removal.
+Bag-of-words cannot determine negation scope, and generic words may recur.
+This changes LDA topics and the shared evaluation corpus compared with the
+previous `not_*` heuristic. All prior sweeps, comparisons, stability results
+and qualitative assessments must be rerun on the same sampled reviews.
 
 Primary rating statistics assign each review to exactly one topic: the
 highest LDA probability (ties use the first topic column) or the BERTopic
@@ -266,16 +286,28 @@ describe this stratified sample, not population risks; intervals assume
 independent reviews and do not adjust for stratification, multiple testing,
 model fitting or confounding. Association is not causation.
 
-Diversity is the fraction of unique words among all words in the top
-descriptors (bigram descriptors contribute two words);
+Diversity is the fraction of unique top descriptors, counting a bigram as
+one descriptor; a separate word-diversity measure splits phrases into words.
+The denominator and topic count affect both measures, so prefer matched-count,
+equal-top-N comparisons and inspect the reported descriptor counts;
 redundancy counts topic pairs with descriptor-set Jaccard similarity >= 0.5.
-Stability is mean optimally matched descriptor-set Jaccard across seed pairs
-42, 43 and 44, with unmatched topics scored zero. BERTopic reuses embeddings
-but refits seeded UMAP and KMeans. These metrics and topic sizes are reported
-alongside coherence; the final topic count is fixed by `num_topics`, not
-automatically selected on coherence. An optional `optimize_lda=True` produces
-an exploratory coherence sweep only. Compare candidate runs in separate
-output directories and use all metrics and human assessments for selection.
+Stability reports optimally matched descriptor-set Jaccard and document
+assignment adjusted Rand index across seed pairs 42, 43 and 44. Unmatched
+topics score zero for Jaccard. BERTopic reuses embeddings but refits seeded
+UMAP and KMeans; LDA uses the same passes, workers and inference settings
+for every seed.
+
+With `optimize_lda=True` and no override, candidates must have finite
+coherence, the requested number of topics, and no empty dominant topic.
+Within each model, candidates are ranked on coherence, descriptor diversity
+and minimum topic size (higher is better), and the mean of their percentile
+ranks determines the selection; ties use the smaller count. Matched mode
+averages both models' scores over candidates eligible for both. Equal metric
+weighting is a transparent heuristic, not a validated universal optimum.
+Inspect the full sweep and use explicit `lda_num_topics` and
+`bertopic_num_topics` overrides as appropriate. `num_topics` sets both, while
+model-specific overrides take precedence. Matched runs require equal counts.
+Sweep candidates and embeddings are reused within a run, not across runs.
 
 ### Independent human assessment
 
@@ -285,6 +317,9 @@ keywords, assigned representative reviews and ratings to score coherence,
 interpretability and aspect relevance from 1 (poor) to 5 (excellent), and
 redundancy from 1 (distinct) to 5 (highly redundant). Enter one score per
 topic and criterion; repeated rows may be left blank or repeat the same score.
+Independently assign `topic_type` as `product_category`, `product_feature`,
+`product_deficiency`, `generic_sentiment`, `unrelated`, or `mixed`. A product
+category is not a defect; leave a label blank when evidence is insufficient.
 LDA representatives are ranked by their original probabilities among
 dominant assignments; KMeans representatives are tied and chosen in input
 order. A topic with no assigned reviews is retained with an empty review.
@@ -300,7 +335,8 @@ ModelEvaluator.save_human_evaluation(
 ```
 
 This writes paired scores, disagreements and per-criterion exact agreement,
-mean absolute disagreement and unpaired counts. Resolve disagreements
+mean absolute disagreement and unpaired counts, plus paired topic types.
+Resolve disagreements
 separately before opening the key. Human conclusions require completed
 independent assessments; the software does not fabricate them. Pipeline runs
 refuse to overwrite existing worksheets or the key; use a new output directory.

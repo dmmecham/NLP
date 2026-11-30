@@ -16,6 +16,37 @@ from sentiment_analysis import AspectSentimentAnalyzer
 
 
 class ModelEvaluatorTest(unittest.TestCase):
+    def test_rebuilding_lda_corpus_invalidates_sweep_candidates(self):
+        model = LDATopicModel()
+        model.candidate_models[2] = object()
+        model.create_dictionary_and_corpus(
+            [["battery", "screen"], ["battery", "charger"], ["screen", "charger"]]
+        )
+        self.assertEqual(model.candidate_models, {})
+
+    def test_selection_uses_all_metrics_and_supports_matched_counts(self):
+        table = pd.DataFrame({
+            "num_topics": [5, 7, 9],
+            "lda_coherence": [-.8, -1., -.5],
+            "lda_diversity": [.4, .9, .2],
+            "lda_min_topic_size": [10, 20, 1],
+            "lda_actual_topics": [5, 7, 9],
+            "bertopic_coherence": [-.5, -.8, -1.],
+            "bertopic_diversity": [.9, .4, .2],
+            "bertopic_min_topic_size": [20, 10, 1],
+            "bertopic_actual_topics": [5, 7, 9],
+        })
+        selected, ranked = ModelEvaluator.select_topic_counts(table)
+        self.assertEqual(selected, {"lda": 7, "bertopic": 5})
+        self.assertTrue(ranked["lda_eligible"].all())
+        matched, _ = ModelEvaluator.select_topic_counts(table, mode="matched")
+        self.assertEqual(matched["lda"], matched["bertopic"])
+        table["lda_min_topic_size"] = 0
+        with self.assertRaisesRegex(ValueError, "No eligible"):
+            ModelEvaluator.select_topic_counts(table)
+        selected, _ = ModelEvaluator.select_topic_counts(table, models=("bertopic",))
+        self.assertEqual(selected["bertopic"], 5)
+
     def test_umass_known_frequencies_and_ineligible_topic_diagnostics(self):
         corpus = SharedCoherenceCorpus([
             "battery screen", "battery", "battery screen", "screen"
@@ -37,10 +68,10 @@ class ModelEvaluatorTest(unittest.TestCase):
     def test_common_corpus_includes_normalized_negation_for_both_models(self):
         corpus = SharedCoherenceCorpus(
             ["battery does not work", "battery works"],
-            [["battery", "not_work"], ["battery"]],
+            [["battery", "not", "work"], ["battery", "work"]],
         )
-        self.assertIn("not_work", corpus.dictionary.token2id)
-        score, audit = corpus.evaluate({0: ["battery", "not_work"]})
+        self.assertIn("not", corpus.dictionary.token2id)
+        score, audit = corpus.evaluate({0: ["battery", "not"]})
         self.assertTrue(math.isfinite(score))
         self.assertEqual(audit.loc[0, "excluded_count"], 0)
 
@@ -89,6 +120,28 @@ class ModelEvaluatorTest(unittest.TestCase):
             AspectSentimentAnalyzer.dominant_assignments(
                 pd.DataFrame({"topic_0": [0], "topic_1": [0]})
             )
+        with self.assertRaisesRegex(ValueError, "finite"):
+            AspectSentimentAnalyzer.dominant_assignments(
+                pd.DataFrame({"topic_0": [float("inf")], "topic_1": [0]})
+            )
+        invalid = hard.copy()
+        invalid.loc[0, "rating"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "Ratings"):
+            AspectSentimentAnalyzer.identify_negative_drivers(invalid, stats)
+
+    def test_negative_difference_interval_and_zero_complement(self):
+        frame = pd.DataFrame({"topic_0": [1, 1, 0, 0], "topic_1": [0, 0, 1, 1],
+                              "rating": [1, 1, 5, 5]})
+        stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(frame)
+        row = AspectSentimentAnalyzer.identify_negative_drivers(frame, stats).set_index("topic_id").loc[0]
+        self.assertAlmostEqual(row["negative_rate_difference"], 1.)
+        self.assertAlmostEqual(row["difference_ci_lower"], 0.069981, places=5)
+        self.assertAlmostEqual(row["difference_ci_upper"], 1.)
+        all_one = frame.assign(topic_0=1, topic_1=0)
+        stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(all_one)
+        row = AspectSentimentAnalyzer.identify_negative_drivers(all_one, stats).iloc[0]
+        self.assertTrue(pd.isna(row["p_negative_given_not_topic"]))
+        self.assertTrue(pd.isna(row["difference_ci_lower"]))
 
     def test_quality_stability_and_blind_human_agreement(self):
         a = {0: [("battery", 1), ("power", .5)], 1: [("screen", 1), ("glass", .5)]}
@@ -99,7 +152,9 @@ class ModelEvaluatorTest(unittest.TestCase):
         self.assertEqual(quality["diversity"], 1)
         self.assertEqual(quality["topic_sizes"], {0: 1, 1: 1})
         phrases = {0: [("battery life", 1), ("battery power", .5)]}
-        self.assertEqual(ModelEvaluator.topic_quality(phrases, dist)["diversity"], .75)
+        phrase_quality = ModelEvaluator.topic_quality(phrases, dist)
+        self.assertEqual(phrase_quality["diversity"], 1)
+        self.assertEqual(phrase_quality["word_diversity"], .75)
         self.assertEqual(ModelEvaluator.topic_stability(a, b), 1)
         lda = [{"topic_id": k, "terms": v} for k, v in a.items()]
         sheet, key = ModelEvaluator.blind_worksheets(lda, a, dist, dist, top_n_reviews=1)
@@ -109,6 +164,9 @@ class ModelEvaluatorTest(unittest.TestCase):
         first, second = sheet.copy(), sheet.copy()
         first["score_coherence"] = 4
         second["score_coherence"] = [4, 3, 4, 4]
+        first["topic_type"] = "product_category"
+        second["topic_type"] = ["product_feature", "product_category",
+                                 "product_category", "product_category"]
         with tempfile.TemporaryDirectory() as directory:
             p1, p2 = Path(directory) / "one.csv", Path(directory) / "two.csv"
             first.to_csv(p1, index=False)
@@ -117,6 +175,7 @@ class ModelEvaluatorTest(unittest.TestCase):
             self.assertEqual(len(detail), 4)
             self.assertEqual(summary.set_index("criterion").loc["coherence", "exact_agreement"], .75)
             self.assertEqual(len(pd.read_csv(Path(directory) / "human_disagreements.csv")), 1)
+            self.assertEqual(summary.set_index("criterion").loc["topic_type", "exact_agreement"], .75)
 
     def test_comparison_visualization_plots_both_models(self):
         lda = pd.DataFrame({"topic_id": [0, 1], "avg_rating": [2.5, 4.0]})

@@ -13,6 +13,35 @@ from data_loader import AmazonReviewsDataLoader
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    def test_selected_counts_feed_final_training_and_overrides(self):
+        table = pd.DataFrame({
+            "num_topics": [5, 7],
+            "lda_coherence": [-1, -2], "lda_diversity": [.2, .9],
+            "lda_min_topic_size": [1, 10], "lda_actual_topics": [5, 7],
+            "bertopic_coherence": [-1, -2], "bertopic_diversity": [.9, .2],
+            "bertopic_min_topic_size": [10, 1], "bertopic_actual_topics": [5, 7],
+        })
+        for kwargs, expected in (
+            ({}, (7, 5)),
+            ({"lda_num_topics": 5, "bertopic_num_topics": 7}, (5, 7)),
+            ({"selection_mode": "matched", "lda_num_topics": 7}, (7, 7)),
+        ):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as directory:
+                pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+                pipeline.output_dir = Path(directory)
+                pipeline.df = pd.DataFrame({"text": ["a"] * 20, "rating": [5] * 20})
+                with patch.multiple(
+                    pipeline, load_data=DEFAULT, preprocess_data=DEFAULT,
+                    compare_topic_counts=DEFAULT, train_lda=DEFAULT, train_bertopic=DEFAULT,
+                    analyze_sentiment_lda=DEFAULT, analyze_sentiment_bertopic=DEFAULT,
+                    evaluate_and_compare=DEFAULT, generate_visualizations=DEFAULT,
+                    save_experiment_manifest=DEFAULT,
+                ) as mocks:
+                    mocks["compare_topic_counts"].return_value = table
+                    pipeline.run_full_pipeline(use_demo=True, optimize_lda=True, **kwargs)
+                    self.assertEqual(mocks["train_lda"].call_args.kwargs["num_topics"], expected[0])
+                    self.assertEqual(mocks["train_bertopic"].call_args.kwargs["num_topics"], expected[1])
+
     def test_complete_sampling_is_order_independent_and_audited(self):
         rows = pd.DataFrame({
             "text": ["a review", "b review", "c review", "d review",
@@ -49,6 +78,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
             analyze_sentiment_bertopic=DEFAULT,
             evaluate_and_compare=DEFAULT,
             generate_visualizations=DEFAULT,
+            save_experiment_manifest=DEFAULT,
         ):
             pipeline.run_full_pipeline(**kwargs)
         return pipeline.df
@@ -107,15 +137,13 @@ class PipelineDataSelectionTest(unittest.TestCase):
             path="amazon_reviews_us_Electronics_v1_00.tsv",
         )
         pipeline = pipeline_class.return_value
-        args = pipeline.load_data.call_args.kwargs
+        args = pipeline.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["filepath"], "/cache/reviews.tsv")
         self.assertIs(args["use_demo"], False)
         self.assertEqual(args["sample_per_rating"], 1000)
-        self.assertEqual(
-            pipeline.compare_topic_counts.call_args.kwargs["topic_range"],
-            (5, 7, 9, 11, 13, 15, 17, 19),
-        )
-        pipeline.run_full_pipeline.assert_not_called()
+        self.assertTrue(args["optimize_lda"])
+        self.assertEqual(args["selection_mode"], "independent")
+        self.assertIsNone(args["num_topics"])
 
     def test_real_reviews_selected_final_count_runs_sweep(self):
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
