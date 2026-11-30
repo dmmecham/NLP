@@ -16,6 +16,22 @@ class AspectSentimentAnalyzer:
     """Analyzes sentiment at aspect/topic level."""
 
     @staticmethod
+    def dominant_assignments(frame):
+        """Convert each nonempty distribution to one deterministic assignment."""
+        columns = [c for c in frame.columns if c.startswith("topic_")]
+        if not columns:
+            raise ValueError("No topic columns supplied.")
+        values = frame[columns].apply(pd.to_numeric, errors="raise")
+        if values.isna().any().any() or (values < 0).any().any():
+            raise ValueError("Topic weights must be nonnegative and nonmissing.")
+        if (values.sum(axis=1) <= 0).any():
+            raise ValueError("Every review must have an assigned topic.")
+        result = frame.copy()
+        winners = values.to_numpy().argmax(axis=1)
+        result[columns] = np.eye(len(columns), dtype=int)[winners]
+        return result
+
+    @staticmethod
     def compute_aspect_sentiment_distribution(
         topic_dist_df: pd.DataFrame,
         topic_columns: List[str] = None
@@ -187,14 +203,17 @@ class AspectSentimentAnalyzer:
         Returns:
             DataFrame ranking topics by their association with negative reviews
         """
-        # Filter to only negative reviews.
-        negative_reviews = topic_dist_df[
-            topic_dist_df['rating'] <= threshold_stars
-        ]
+        negative_reviews = topic_dist_df[topic_dist_df['rating'] <= threshold_stars]
 
-        if len(negative_reviews) == 0:
-            print("No negative reviews found")
-            return pd.DataFrame()
+        def wilson(count, total):
+            if not total:
+                return (np.nan, np.nan)
+            p = count / total
+            z = 1.959963984540054
+            denom = 1 + z*z/total
+            center = (p + z*z/(2*total))/denom
+            half = z*np.sqrt(p*(1-p)/total + z*z/(4*total*total))/denom
+            return center-half, center+half
 
         results = []
 
@@ -211,9 +230,21 @@ class AspectSentimentAnalyzer:
             ).sum()
 
             pct_negative_with_topic = (
-                topic_present / len(negative_reviews)
-            ) * 100
-
+                topic_present / len(negative_reviews) * 100
+                if len(negative_reviews) else np.nan
+            )
+            inside = topic_dist_df[topic_col] > 0.05
+            n_in, n_out = int(inside.sum()), int((~inside).sum())
+            neg = topic_dist_df['rating'] <= threshold_stars
+            in_count, out_count = int((neg & inside).sum()), int((neg & ~inside).sum())
+            p_in = in_count / n_in if n_in else np.nan
+            p_out = out_count / n_out if n_out else np.nan
+            in_low, in_high = wilson(in_count, n_in)
+            out_low, out_high = wilson(out_count, n_out)
+            difference = p_in - p_out
+            # Newcombe interval using Wilson score intervals for independent groups.
+            diff_low = difference - np.sqrt((p_in-in_low)**2 + (out_high-p_out)**2)
+            diff_high = difference + np.sqrt((in_high-p_in)**2 + (p_out-out_low)**2)
             keywords = ""
             if topic_keywords and topic_id in topic_keywords:
                 top_keywords = [
@@ -228,6 +259,16 @@ class AspectSentimentAnalyzer:
                 'pct_negative_reviews': pct_negative_with_topic,
                 'avg_rating': row['avg_rating'],
                 'count_negative_mentions': topic_present,
+                'review_count': n_in,
+                'topic_prevalence': n_in / len(topic_dist_df),
+                'p_negative_given_topic': p_in,
+                'p_negative_given_not_topic': p_out,
+                'negative_rate_difference': difference,
+                'is_negative_association': (
+                    bool(difference > 0) if np.isfinite(difference) else np.nan
+                ),
+                'difference_ci_lower': diff_low,
+                'difference_ci_upper': diff_high,
                 'impact_score': (
                     avg_topic_prominence * pct_negative_with_topic
                 )
@@ -235,7 +276,7 @@ class AspectSentimentAnalyzer:
 
         results_df = pd.DataFrame(results)
         results_df = results_df.sort_values(
-            'impact_score',
+            'negative_rate_difference',
             ascending=False
         )
 
@@ -317,7 +358,7 @@ class AspectSentimentAnalyzer:
     @staticmethod
     def visualize_negative_drivers(
         negative_drivers_df: pd.DataFrame,
-        title: str = "Drivers of Negative Reviews"
+        title: str = "Negative Rating Associations"
     ):
         """Visualize topics most associated with negative ratings."""
         fig, ax = plt.subplots(
@@ -333,7 +374,7 @@ class AspectSentimentAnalyzer:
         top_drivers = negative_drivers_df.head(top_n).copy()
 
         y_pos = np.arange(len(top_drivers))
-        ax.barh(y_pos, top_drivers['impact_score'])
+        ax.barh(y_pos, top_drivers['negative_rate_difference'])
         ax.set_yticks(y_pos)
         ax.set_yticklabels([
             f"T{int(t)} - {k[:30]}"
@@ -343,7 +384,7 @@ class AspectSentimentAnalyzer:
             )
         ])
         ax.set_xlabel(
-            'Impact Score (Prominence × Negative Review %)'
+            'Negative rating rate difference (topic − other reviews)'
         )
         ax.set_title(title)
         ax.invert_yaxis()

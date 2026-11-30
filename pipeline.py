@@ -6,6 +6,8 @@ Runs complete end-to-end analysis with both LDA and BERTopic.
 
 from typing import Dict, Optional, Tuple
 from pathlib import Path
+import json
+from itertools import combinations
 
 import numpy as np
 import pandas as pd
@@ -15,7 +17,8 @@ from lda_model import LDATopicModel
 from bertopic_model import BERTopicModel
 from sentiment_analysis import AspectSentimentAnalyzer
 from data_loader import AmazonReviewsDataLoader
-from evaluation import ModelEvaluator
+from evaluation import ModelEvaluator, SharedCoherenceCorpus
+from sklearn.feature_extraction.text import CountVectorizer
 
 
 class AspectSentimentPipeline:
@@ -59,16 +62,17 @@ class AspectSentimentPipeline:
             )
         elif filepath:
             print(f"Loading reviews from {filepath}...")
-            self.df = AmazonReviewsDataLoader.load_from_csv(
-                filepath,
-                nrows=nrows
-            )
-
             if sample_per_rating:
-                self.df = AmazonReviewsDataLoader.sample_by_rating(
-                    self.df,
-                    samples_per_rating=sample_per_rating
+                if nrows is not None:
+                    raise ValueError("Full-file sampling cannot be combined with nrows.")
+                self.df, manifest = AmazonReviewsDataLoader.sample_complete_file(
+                    filepath, samples_per_rating=sample_per_rating
                 )
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                with (self.output_dir / "dataset_manifest.json").open("w", encoding="utf-8") as file:
+                    json.dump(manifest, file, indent=2)
+            else:
+                self.df = AmazonReviewsDataLoader.load_from_csv(filepath, nrows=nrows)
         else:
             raise ValueError(
                 "Either filepath or use_demo must be provided."
@@ -99,6 +103,7 @@ class AspectSentimentPipeline:
             self.df,
             text_column="text"
         )
+        self.evaluation_corpus = SharedCoherenceCorpus(self.df["text_cleaned"].tolist())
 
         print("Sample preprocessed review:")
         idx = 0
@@ -118,9 +123,8 @@ class AspectSentimentPipeline:
         """
         Evaluate LDA and BERTopic over the same topic-count range.
 
-        LDA and BERTopic are evaluated independently using U_Mass
-        coherence. The best topic count for each model is selected
-        from the resulting scores.
+        LDA and BERTopic use the same evaluation corpus and U_Mass
+        procedure. This sweep is exploratory and does not select a model.
 
         The BERTopic model reuses its sentence embeddings across
         topic counts because the input review texts do not change.
@@ -153,8 +157,11 @@ class AspectSentimentPipeline:
 
         lda_scores = self.lda_model.optimize_topics(
             tokens,
-            topic_range=valid_topic_counts
+            topic_range=valid_topic_counts,
+            evaluation_corpus=self.evaluation_corpus
         )
+        for count, audit in self.lda_model.coherence_audits.items():
+            audit.to_csv(self.output_dir / f"lda_coherence_audit_{count}.csv", index=False)
 
         # Evaluate BERTopic across the same topic counts.
         print("\nEvaluating BERTopic topic counts...")
@@ -173,8 +180,9 @@ class AspectSentimentPipeline:
                 num_topics=count
             )
 
-            score = self.bertopic_model.calculate_coherence(
-                tokens
+            score = self.bertopic_model.calculate_coherence(self.evaluation_corpus)
+            self.bertopic_model.coherence_audit.to_csv(
+                self.output_dir / f"bertopic_coherence_audit_{count}.csv", index=False
             )
 
             bertopic_scores[count] = score
@@ -271,7 +279,10 @@ class AspectSentimentPipeline:
             num_topics=num_topics
         )
 
-        self.lda_coherence = self.lda_model.calculate_coherence()
+        self.lda_coherence = self.lda_model.calculate_coherence(self.evaluation_corpus)
+        self.lda_model.coherence_audit.to_csv(
+            self.output_dir / "lda_coherence_audit.csv", index=False
+        )
 
         self.lda_topics = self.lda_model.get_topics(num_words=10)
 
@@ -307,15 +318,39 @@ class AspectSentimentPipeline:
             num_topics=num_topics
         )
 
-        # Evaluate BERTopic using the LDA-tokenized corpus.
-        self.bertopic_coherence = (
-            self.bertopic_model.calculate_coherence(
-                self.df["tokens"].tolist()
+        # Compare representations on the same fitted clusters and corpus.
+        self.bertopic_model.model.update_topics(
+            texts, vectorizer_model=CountVectorizer()
+        )
+        before_topics = self.bertopic_model.get_topics(top_n=10)
+        before_score = self.bertopic_model.calculate_coherence(self.evaluation_corpus)
+        self.bertopic_model.coherence_audit.to_csv(
+            self.output_dir / "bertopic_before_coherence_audit.csv", index=False
+        )
+        self.bertopic_model.model.update_topics(
+            texts, vectorizer_model=CountVectorizer(
+                stop_words="english", ngram_range=(1, 2)
             )
+        )
+        self.bertopic_coherence = self.bertopic_model.calculate_coherence(self.evaluation_corpus)
+        self.bertopic_model.coherence_audit.to_csv(
+            self.output_dir / "bertopic_coherence_audit.csv", index=False
         )
 
         self.bertopic_topics = self.bertopic_model.get_topics(
             top_n=10
+        )
+        comparison = []
+        for representation, topics, score in (
+            ("before", before_topics, before_score),
+            ("after", self.bertopic_topics, self.bertopic_coherence),
+        ):
+            for topic_id, terms in topics.items():
+                comparison.append({"representation": representation, "topic_id": topic_id,
+                                   "keywords": ", ".join(word for word, _ in terms),
+                                   "coherence": score})
+        pd.DataFrame(comparison).to_csv(
+            self.output_dir / "bertopic_representation_comparison.csv", index=False
         )
 
         print(
@@ -346,9 +381,13 @@ class AspectSentimentPipeline:
                 "LDA model not trained. Call train_lda() first."
             )
 
-        topic_dist = self.lda_model.get_review_topic_distribution(
+        soft_dist = self.lda_model.get_review_topic_distribution(
             self.df
         )
+        soft_dist.to_csv(self.output_dir / "lda_soft_topic_distribution.csv", index=False)
+        soft_sentiment = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(soft_dist)
+        soft_sentiment.to_csv(self.output_dir / "lda_soft_aspect_sentiment.csv", index=False)
+        topic_dist = AspectSentimentAnalyzer.dominant_assignments(soft_dist)
 
         topic_dist.to_csv(
             self.output_dir / "lda_topic_distribution.csv",
@@ -399,7 +438,7 @@ class AspectSentimentPipeline:
         print("\nTop 5 negative drivers (LDA):")
         print(
             negative_drivers.head()[
-                ["topic_id", "keywords", "impact_score", "avg_rating"]
+                ["topic_id", "keywords", "negative_rate_difference", "avg_rating"]
             ]
         )
 
@@ -407,7 +446,8 @@ class AspectSentimentPipeline:
             "aspect_sentiment": aspect_sentiment,
             "negative_drivers": negative_drivers,
             "one_star_percentages": one_star_percentages,
-            "topic_distribution": topic_dist
+            "topic_distribution": topic_dist,
+            "soft_topic_distribution": soft_dist
         }
 
         return aspect_sentiment
@@ -426,6 +466,7 @@ class AspectSentimentPipeline:
         topic_dist = self.bertopic_model.get_review_topic_distribution(
             self.df
         )
+        topic_dist = AspectSentimentAnalyzer.dominant_assignments(topic_dist)
 
         topic_dist.to_csv(
             self.output_dir / "bertopic_topic_distribution.csv",
@@ -473,7 +514,7 @@ class AspectSentimentPipeline:
         print("\nTop 5 negative drivers (BERTopic):")
         print(
             negative_drivers.head()[
-                ["topic_id", "keywords", "impact_score", "avg_rating"]
+                ["topic_id", "keywords", "negative_rate_difference", "avg_rating"]
             ]
         )
 
@@ -514,7 +555,8 @@ class AspectSentimentPipeline:
                     )
                 ),
                 "optimal_topics": len(self.lda_topics),
-                "best_coherence": self.lda_coherence
+                "best_coherence": self.lda_coherence,
+                "coherence_comparison": self.coherence_comparison
             },
             "bertopic": {
                 "aspect_sentiment": (
@@ -530,6 +572,43 @@ class AspectSentimentPipeline:
                 "best_coherence": self.bertopic_coherence
             }
         }
+        lda_topics = {topic["topic_id"]: topic["terms"] for topic in self.lda_topics}
+        quality = {}
+        for name, topics, sentiment in (
+            ("lda", lda_topics, self.lda_sentiment),
+            ("bertopic", self.bertopic_topics, self.bertopic_sentiment),
+        ):
+            quality[name] = ModelEvaluator.topic_quality(topics, sentiment["topic_distribution"])
+            results[name]["topic_quality"] = quality[name]
+        with (self.output_dir / "topic_quality.json").open("w", encoding="utf-8") as file:
+            json.dump(quality, file, indent=2)
+
+        worksheet_paths = [self.output_dir / f"human_worksheet_{i}.csv" for i in (1, 2)]
+        key_path = self.output_dir / "human_blinding_key.csv"
+        if any(path.exists() for path in [*worksheet_paths, key_path]):
+            raise FileExistsError(
+                "Human evaluation files already exist; use a new output directory "
+                "to avoid overwriting annotations or their blinding key."
+            )
+        lda_representatives = self.lda_sentiment["soft_topic_distribution"].copy()
+        topic_columns = [column for column in lda_representatives.columns
+                         if column.startswith("topic_")]
+        lda_representatives[topic_columns] *= self.lda_sentiment["topic_distribution"][topic_columns]
+        worksheet, key = ModelEvaluator.blind_worksheets(
+            self.lda_topics, self.bertopic_topics,
+            lda_representatives,
+            self.bertopic_sentiment["topic_distribution"],
+        )
+        for path in worksheet_paths:
+            worksheet.to_csv(path, index=False)
+        key.to_csv(key_path, index=False)
+
+        stability = self.measure_stability()
+        stability.to_csv(self.output_dir / "topic_stability.csv", index=False)
+        for name in ("lda", "bertopic"):
+            results[name]["stability"] = stability.loc[
+                stability["model"] == name, "matched_jaccard"
+            ].mean()
 
         # Save the one-star aspect comparison in one file.
         lda_one_star = (
@@ -566,6 +645,43 @@ class AspectSentimentPipeline:
 
         return results
 
+    def measure_stability(self, seeds=(42, 43, 44)):
+        """Retrain at fixed topic counts; compare all seed pairs by matched keywords."""
+        if len(set(seeds)) < 2 or len(set(seeds)) != len(seeds):
+            raise ValueError("At least two distinct seeds are required.")
+        texts = self.df["text_cleaned"].tolist()
+        tokens = self.df["tokens"].tolist()
+        runs = {"lda": {}, "bertopic": {}}
+        for seed in seeds:
+            if seed == self.lda_model.random_state:
+                lda = self.lda_topics
+            else:
+                model = LDATopicModel(workers=1, random_state=seed)
+                model.train(tokens, num_topics=len(self.lda_topics))
+                lda = model.get_topics(num_words=10)
+            runs["lda"][seed] = {topic["topic_id"]: topic["terms"] for topic in lda}
+            if seed == self.bertopic_model.random_state:
+                bert = self.bertopic_topics
+            else:
+                model = BERTopicModel(
+                    embedding_model=self.bertopic_model.embedding_model_name,
+                    language=self.bertopic_model.language, random_state=seed,
+                )
+                model.embeddings = self.bertopic_model.embeddings
+                model.embedding_texts = self.bertopic_model.embedding_texts
+                model._sentence_model = self.bertopic_model._sentence_model
+                model.train(texts, num_topics=len(self.bertopic_topics))
+                bert = model.get_topics(top_n=10)
+            runs["bertopic"][seed] = bert
+        return pd.DataFrame([
+            {"model": name, "seed_1": first, "seed_2": second,
+             "matched_jaccard": ModelEvaluator.topic_stability(
+                 models[first], models[second]
+             )}
+            for name, models in runs.items()
+            for first, second in combinations(seeds, 2)
+        ])
+
     def generate_visualizations(self):
         """Generate comparison visualizations."""
         print("\n" + "=" * 80)
@@ -595,7 +711,7 @@ class AspectSentimentPipeline:
 
         fig_lda = AspectSentimentAnalyzer.visualize_negative_drivers(
             self.lda_sentiment["negative_drivers"],
-            title="LDA - Drivers of Negative Reviews"
+            title="LDA - Negative Rating Associations"
         )
 
         fig_lda.savefig(
@@ -606,7 +722,7 @@ class AspectSentimentPipeline:
 
         fig_bert = AspectSentimentAnalyzer.visualize_negative_drivers(
             self.bertopic_sentiment["negative_drivers"],
-            title="BERTopic - Drivers of Negative Reviews"
+            title="BERTopic - Negative Rating Associations"
         )
 
         fig_bert.savefig(
@@ -632,12 +748,20 @@ class AspectSentimentPipeline:
         By default, use the provided CSV, or demo data if no path is given.
         Set use_demo explicitly to override this selection.
 
-        If optimize_lda is True, evaluate both LDA and BERTopic
-        over the same topic-count range and select the best count
-        for each model using U_Mass coherence.
+        If optimize_lda is True, run an exploratory coherence sweep;
+        the final models still use num_topics.
         """
         if use_demo is None:
             use_demo = not bool(filepath)
+
+        existing_human_files = [
+            self.output_dir / f"human_worksheet_{i}.csv" for i in (1, 2)
+        ] + [self.output_dir / "human_blinding_key.csv"]
+        if any(path.exists() for path in existing_human_files):
+            raise FileExistsError(
+                "Human evaluation files already exist; use a new output directory "
+                "to preserve annotations and their key."
+            )
 
         try:
             # Step 1: Load data.
@@ -651,34 +775,13 @@ class AspectSentimentPipeline:
             # Step 2: Preprocess data.
             self.preprocess_data()
 
-            # Step 3: Optionally compare topic counts.
+            # Step 3: Optionally produce an exploratory coherence sweep.
             if optimize_lda:
-                comparison_df = self.compare_topic_counts()
-
-                valid_lda = comparison_df.dropna(
-                    subset=["lda_coherence"]
-                )
-
-                valid_bertopic = comparison_df.dropna(
-                    subset=["bertopic_coherence"]
-                )
-
-                lda_topic_count = int(
-                    valid_lda.loc[
-                        valid_lda["lda_coherence"].idxmax(),
-                        "num_topics"
-                    ]
-                )
-
-                bertopic_topic_count = int(
-                    valid_bertopic.loc[
-                        valid_bertopic["bertopic_coherence"].idxmax(),
-                        "num_topics"
-                    ]
-                )
-            else:
-                lda_topic_count = num_topics
-                bertopic_topic_count = num_topics
+                self.compare_topic_counts()
+                print("Coherence sweep is exploratory; final topic count remains "
+                      "fixed for quality and human assessment.")
+            lda_topic_count = num_topics
+            bertopic_topic_count = num_topics
 
             # Step 4: Train final models.
             self.train_lda(num_topics=lda_topic_count)
@@ -726,7 +829,6 @@ if __name__ == "__main__":
     # pipeline.run_full_pipeline(
     #     filepath="path/to/amazon_reviews.csv",
     #     num_topics=10,
-    #     nrows=5000,
     #     sample_per_rating=500,
     #     optimize_lda=True
     # )

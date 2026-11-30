@@ -31,8 +31,9 @@ aspect_sentiment_analysis/
 - **Contextual Stream (for BERTopic)**: Light normalization preserving sentence structure for transformers
 
 ### 2. Topic Modeling
-- **LDA**: Train on term frequencies, optimize topic count using coherence metrics
-- **BERTopic**: Generate sentence embeddings, cluster semantically similar reviews, extract keywords
+- **LDA**: Train on term frequencies; inspect topic-count sweeps as exploratory results
+- **BERTopic**: Generate embeddings from lightly normalized text, cluster reviews,
+  and extract c-TF-IDF keywords using English stopwords and unigrams/bigrams
 - BERTopic uses KMeans: each review receives one topic, not a probability distribution.
   Its output topic columns are one-hot assignments (1 for the assigned topic, 0 otherwise).
   `train()` returns `None` for probabilities, and `min_topic_size` does not apply to KMeans.
@@ -41,7 +42,7 @@ aspect_sentiment_analysis/
 - Map review star ratings to extracted topics
 - Compute aspect-level sentiment distribution
 - Identify features tied to low ratings (1-2 stars)
-- Calculate impact scores for negative drivers
+- Compare negative-rating rates inside and outside each assigned topic
 
 ### 4. Evaluation
 - Coherence scores for topic quality
@@ -102,8 +103,8 @@ pipeline.run_full_pipeline(use_demo=True, num_topics=5)
 `real_reviews.py` automatically downloads the Electronics TSV from
 [Amazon US Customer Reviews on Kaggle](https://www.kaggle.com/datasets/cynthiarempel/amazon-us-customer-reviews-dataset)
 using KaggleHub, which caches the file for subsequent runs. The file is
-approximately 1.7 GB, even though the script reads only its first 10,000
-rows and then samples up to 1,000 reviews per rating. Allow enough disk
+approximately 1.7 GB. The script scans the entire file and samples up to
+1,000 distinct reviews per rating with seed 42. Allow enough disk and memory
 space and download time. Download errors are reported; the script never
 falls back to demo data.
 
@@ -129,9 +130,8 @@ pipeline.run_full_pipeline(
     filepath="path/to/amazon_reviews.csv",
     use_demo=False,
     num_topics=10,
-    nrows=5000,
     sample_per_rating=500,
-    optimize_lda=True
+    optimize_lda=False
 )
 ```
 
@@ -153,7 +153,7 @@ pipeline.load_data(use_demo=True)
 pipeline.preprocess_data()
 
 # 3. Train both models
-pipeline.train_lda(num_topics=10, optimize_topics=True)
+pipeline.train_lda(num_topics=10)
 pipeline.train_bertopic(num_topics=10)
 
 # 4. Analyze sentiment
@@ -183,7 +183,9 @@ text,rating
 ## Output Files
 
 - `lda_coherence_scores.csv` - Coherence scores for different topic counts
-- `lda_topic_distribution.csv` - Topic probabilities for each review (LDA)
+- `dataset_manifest.json` - Sampling seed, validation counts and sampled content IDs
+- `lda_topic_distribution.csv` - Dominant one-hot assignments (LDA)
+- `lda_soft_topic_distribution.csv`, `lda_soft_aspect_sentiment.csv` - Supplementary LDA soft-membership results
 - `lda_aspect_sentiment.csv` - Average ratings per topic (LDA)
 - `lda_negative_drivers.csv` - Topics ranked by association with negative reviews
 - `bertopic_topic_distribution.csv` - One-hot topic assignments for each review (BERTopic)
@@ -193,6 +195,87 @@ text,rating
 - `comparison_sentiment.png` - Visual comparison of topic sentiment
 - `lda_negative_drivers.png` - LDA's top negative drivers
 - `bertopic_negative_drivers.png` - BERTopic's top negative drivers
+- `*_coherence_audit*.csv` - Per-topic displayed, retained, excluded and duplicate keywords and scores
+- `bertopic_representation_comparison.csv` - Before/after keywords and overall coherence on fixed clusters
+- `topic_quality.json` - Diversity, topic sizes and near-duplicate pairs
+- `topic_stability.csv` - Pairwise seed stability
+- `human_worksheet_1.csv`, `human_worksheet_2.csv` - Independent blinded assessment sheets
+- `human_blinding_key.csv` - Model/topic lookup; keep hidden until both researchers finish
+
+### Evaluation protocol
+
+Full-file sampling validates text and integer 1–5 ratings, removes exact
+duplicates defined by stripped text **and** rating, then selects the lowest
+seeded SHA-256 priorities independently within each rating. IDs are SHA-256
+hashes of rating and stripped text; the manifest records them and mutually
+exclusive validation counts. Sampling is independent of source row order.
+The cap creates a rating-stratified sample, not the population rating
+distribution. `nrows` is for exploratory unsampled loads and cannot be
+combined with full-file sampling.
+
+Both models use the same unfiltered evaluation dictionary and document
+corpus, built from lightly normalized text with English stopword removal and
+unigrams/bigrams. The same top-10 displayed descriptors and Gensim U_Mass
+procedure apply to both. Terms absent from this vocabulary, including LDA
+lemmas that do not occur verbatim and BERTopic padding/stopwords, are recorded
+in the audit; a topic with fewer than two distinct retained terms makes the
+overall score unavailable. Even when all topics are eligible, compare scores
+with their coverage audits: excluding terms can change coherence. The
+before/after BERTopic comparison recomputes c-TF-IDF on the same clusters,
+first with the previous default unigram vectorizer, then with the stopword
+and bigram vectorizer; embeddings and assignments do not change.
+
+Primary rating statistics assign each review to exactly one topic: the
+highest LDA probability (ties use the first topic column) or the BERTopic
+cluster. LDA's original distributions and overlapping threshold-based
+statistics are saved separately. For ratings of 1–2, the driver table ranks
+`P(negative | topic) - P(negative | not topic)` and includes counts,
+prevalence and a 95% Newcombe/Wilson interval for the difference. The old
+prominence × prevalence impact score remains descriptive only. Estimates
+flag a topic as positively associated only when its rate difference is above
+zero; the interval shows the uncertainty in that estimate. Estimates
+describe this stratified sample, not population risks; intervals assume
+independent reviews and do not adjust for stratification, multiple testing,
+model fitting or confounding. Association is not causation.
+
+Diversity is the fraction of unique words among all words in the top
+descriptors (bigram descriptors contribute two words);
+redundancy counts topic pairs with descriptor-set Jaccard similarity >= 0.5.
+Stability is mean optimally matched descriptor-set Jaccard across seed pairs
+42, 43 and 44, with unmatched topics scored zero. BERTopic reuses embeddings
+but refits seeded UMAP and KMeans. These metrics and topic sizes are reported
+alongside coherence; the final topic count is fixed by `num_topics`, not
+automatically selected on coherence. An optional `optimize_lda=True` produces
+an exploratory coherence sweep only. Compare candidate runs in separate
+output directories and use all metrics and human assessments for selection.
+
+### Independent human assessment
+
+Each researcher works separately on their own worksheet, without opening the
+blinding key or seeing the other's scores. For each blind topic, use its
+keywords, assigned representative reviews and ratings to score coherence,
+interpretability and aspect relevance from 1 (poor) to 5 (excellent), and
+redundancy from 1 (distinct) to 5 (highly redundant). Enter one score per
+topic and criterion; repeated rows may be left blank or repeat the same score.
+LDA representatives are ranked by their original probabilities among
+dominant assignments; KMeans representatives are tied and chosen in input
+order. A topic with no assigned reviews is retained with an empty review.
+Blinding is partial: keywords can suggest the originating model.
+
+After both researchers finish, run:
+
+```python
+from evaluation import ModelEvaluator
+ModelEvaluator.save_human_evaluation(
+    "results/human_worksheet_1.csv", "results/human_worksheet_2.csv", "results"
+)
+```
+
+This writes paired scores, disagreements and per-criterion exact agreement,
+mean absolute disagreement and unpaired counts. Resolve disagreements
+separately before opening the key. Human conclusions require completed
+independent assessments; the software does not fabricate them. Pipeline runs
+refuse to overwrite existing worksheets or the key; use a new output directory.
 
 ## Key Classes
 
@@ -233,15 +316,14 @@ Comparison tools:
 
 1. **How well can topic modeling identify which features/issues are most associated with negative product reviews?**
    - Both models identify topics correlated with low ratings
-   - Impact scores quantify the association strength
+   - Conditional rating differences quantify descriptive association
 
 2. **How do LDA and BERTopic differ when applied to the same dataset?**
    - LDA: Word-frequency based, faster, interpretable
-   - BERTopic: Context-aware, semantic understanding, better grouping of similar aspects
+   - BERTopic: Contextual embeddings and clustering
 
 3. **Is BERTopic more effective at grouping similar features and issues than LDA?**
-   - BERTopic typically groups semantically similar terms better
-   - Better handles synonyms (e.g., "screen", "display", "glass")
+   - Compare blinded human assessments and quality metrics before drawing conclusions
 
 4. **How different are the conclusions reached using each model?**
    - Comparison report shows differences in identified aspects and their ratings

@@ -8,9 +8,34 @@ from unittest.mock import DEFAULT, patch
 import pandas as pd
 
 from pipeline import AspectSentimentPipeline
+from data_loader import AmazonReviewsDataLoader
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    def test_complete_sampling_is_order_independent_and_audited(self):
+        rows = pd.DataFrame({
+            "text": ["a review", "b review", "c review", "d review",
+                     "a review", None, "  ", "bad rating"],
+            "rating": [1, 1, 1, 5, 1, 2, 2, 7],
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reviews.csv"
+            rows.to_csv(path, index=False)
+            sample, manifest = AmazonReviewsDataLoader.sample_complete_file(
+                path, samples_per_rating=2, chunksize=2
+            )
+            rows.iloc[::-1].to_csv(path, index=False)
+            reversed_sample, reversed_manifest = AmazonReviewsDataLoader.sample_complete_file(
+                path, samples_per_rating=2, chunksize=3
+            )
+            pd.testing.assert_frame_equal(sample, reversed_sample)
+            self.assertEqual(manifest["review_ids"], reversed_manifest["review_ids"])
+            self.assertEqual(manifest["counts"], {
+                "raw": 8, "missing_text": 1, "empty_text": 1,
+                "invalid_rating": 1, "duplicates": 1, "valid_unique": 4,
+                "final": 3,
+            })
+
     def run_pipeline(self, **kwargs):
         pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
         pipeline.output_dir = Path("unused")
@@ -71,7 +96,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
     def test_real_reviews_script_explicitly_requests_real_data(self):
         results = pd.DataFrame(columns=[
             "topic_id", "avg_rating", "negative_sentiment_score", "count_docs",
-            "keywords", "impact_score",
+            "keywords", "impact_score", "negative_rate_difference",
         ])
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"

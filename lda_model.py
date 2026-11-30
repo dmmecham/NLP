@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from gensim import corpora, models
 from gensim.models import CoherenceModel
+from evaluation import SharedCoherenceCorpus
 
 import logging
 
@@ -22,7 +23,7 @@ logging.basicConfig(level=logging.WARNING)
 class LDATopicModel:
     """Latent Dirichlet Allocation topic model for product reviews."""
 
-    def __init__(self, workers: int = 4, random_state: int = 42):
+    def __init__(self, workers: int = 1, random_state: int = 42):
         self.dictionary = None
         self.corpus = None
         self.model = None
@@ -153,7 +154,7 @@ class LDATopicModel:
         print("LDA training complete!")
         return self.model
 
-    def calculate_coherence(self) -> float:
+    def calculate_coherence(self, evaluation_corpus=None, top_n=10) -> float:
         """Calculate U_Mass coherence for the currently trained model."""
         if self.model is None:
             raise ValueError("Model not trained yet.")
@@ -164,14 +165,13 @@ class LDATopicModel:
                 "Recreate them using create_dictionary_and_corpus()."
             )
 
-        coherence_model = CoherenceModel(
-            model=self.model,
-            corpus=self.corpus,
-            dictionary=self.dictionary,
-            coherence="u_mass"
-        )
-
-        score = coherence_model.get_coherence()
+        if evaluation_corpus is None:
+            evaluation_corpus = SharedCoherenceCorpus(
+                [" ".join(review) for review in self._prepared_reviews]
+            )
+        topics = {topic["topic_id"]: topic["terms"]
+                  for topic in self.get_topics(num_words=top_n)}
+        score, self.coherence_audit = evaluation_corpus.evaluate(topics)
 
         print(f"Coherence Score (U_Mass): {score:.4f}")
         return score
@@ -180,7 +180,8 @@ class LDATopicModel:
         self,
         tokenized_reviews: List[List[str]],
         topic_range: range = range(5, 21, 2),
-        passes: int = 10
+        passes: int = 10,
+        evaluation_corpus=None
     ) -> Dict[int, float]:
         """
         Find candidate topic counts by comparing U_Mass coherence.
@@ -219,6 +220,7 @@ class LDATopicModel:
 
         # Reset results so repeated optimization runs do not mix scores.
         self.coherence_scores = {}
+        self.coherence_audits = {}
 
         print(
             "Optimizing topic count in range "
@@ -238,14 +240,16 @@ class LDATopicModel:
                 minimum_probability=0.0
             )
 
-            coherence_model = CoherenceModel(
-                model=candidate_model,
-                corpus=self.corpus,
-                dictionary=self.dictionary,
-                coherence="u_mass"
-            )
-
-            score = coherence_model.get_coherence()
+            if evaluation_corpus is None:
+                evaluation_corpus = SharedCoherenceCorpus(
+                    [" ".join(review) for review in reviews]
+                )
+            terms = dict(candidate_model.show_topics(
+                num_topics=-1, num_words=10, formatted=False
+            ))
+            score, audit = evaluation_corpus.evaluate(terms)
+            self.coherence_audits[num_topics] = audit
+            print(f"    Keyword audit: {audit.to_dict('records')}")
             self.coherence_scores[num_topics] = score
 
             print(f"    {num_topics} topics: {score:.4f}")

@@ -11,8 +11,9 @@ import torch
 from sentence_transformers import SentenceTransformer
 from bertopic import BERTopic
 from sklearn.cluster import KMeans
-from gensim.corpora import Dictionary
-from gensim.models import CoherenceModel
+from sklearn.feature_extraction.text import CountVectorizer
+from umap import UMAP
+from evaluation import SharedCoherenceCorpus
 import logging
 
 logging.basicConfig(level=logging.WARNING)
@@ -24,7 +25,8 @@ class BERTopicModel:
     def __init__(
         self,
         embedding_model: str = "all-MiniLM-L6-v2",
-        language: str = "english"
+        language: str = "english",
+        random_state: int = 42
     ):
         """
         Initialize BERTopic model.
@@ -35,6 +37,7 @@ class BERTopicModel:
         """
         self.embedding_model_name = embedding_model
         self.language = language
+        self.random_state = random_state
         self.embeddings = None
         self.embedding_texts = None
         self.model = None
@@ -115,7 +118,7 @@ class BERTopicModel:
         # Initialize clustering with KMeans for consistent topics.
         clustering_model = KMeans(
             n_clusters=num_topics,
-            random_state=42,
+            random_state=self.random_state,
             n_init=10
         )
 
@@ -123,6 +126,12 @@ class BERTopicModel:
             embedding_model=self._get_sentence_model(),
             language=self.language,
             hdbscan_model=clustering_model,
+            umap_model=UMAP(n_neighbors=15, n_components=5,
+                            min_dist=0.0, metric="cosine",
+                            random_state=self.random_state),
+            vectorizer_model=CountVectorizer(
+                stop_words="english", ngram_range=(1, 2)
+            ),
             verbose=True
         )
 
@@ -137,94 +146,24 @@ class BERTopicModel:
 
     def calculate_coherence(
         self,
-        tokenized_texts: List[List[str]],
+        tokenized_texts,
         top_n: int = 10
     ) -> float:
-        """
-        Calculate BERTopic coherence using U_Mass.
-
-        BERTopic keywords are evaluated against the same
-        lemmatized token corpus used by LDA.
-
-        Keywords that do not appear in the LDA vocabulary
-        are excluded from the calculation.
-
-        Args:
-            tokenized_texts: LDA-preprocessed review tokens.
-            top_n: Number of top keywords per topic to evaluate.
-
-        Returns:
-            Overall U_Mass coherence score.
-        """
+        """Evaluate displayed keywords using the shared U_Mass procedure."""
         if self.model is None:
             raise ValueError("Model not trained yet")
-
-        if not tokenized_texts:
-            raise ValueError("No tokenized documents provided.")
-
-        # Create the same type of vocabulary and corpus used by LDA.
-        dictionary = Dictionary(tokenized_texts)
-        corpus = [
-            dictionary.doc2bow(text)
-            for text in tokenized_texts
-        ]
-
-        if len(dictionary) == 0:
-            raise ValueError(
-                "The tokenized corpus has an empty vocabulary."
+        corpus = tokenized_texts
+        if not isinstance(corpus, SharedCoherenceCorpus):
+            corpus = SharedCoherenceCorpus(
+                [" ".join(text) if not isinstance(text, str) else text
+                 for text in tokenized_texts]
             )
-
-        topic_words = []
-        excluded_topics = 0
-
-        # Extract BERTopic keywords and retain only words
-        # that exist in the LDA vocabulary.
-        for topic_id in sorted(set(self.model.topics_)):
-            if topic_id == -1:
-                continue
-
-            keywords = self.model.get_topic(topic_id)
-
-            if not keywords:
-                excluded_topics += 1
-                continue
-
-            valid_words = [
-                word
-                for word, _ in keywords[:top_n]
-                if word in dictionary.token2id
-            ]
-
-            # U_Mass requires meaningful topic-word overlap.
-            if len(valid_words) >= 2:
-                topic_words.append(valid_words)
-            else:
-                excluded_topics += 1
-
-        if not topic_words:
-            print(
-                "Unable to calculate BERTopic coherence: "
-                "no topics had enough words in the LDA vocabulary."
-            )
-            return np.nan
-
-        coherence_model = CoherenceModel(
-            topics=topic_words,
-            corpus=corpus,
-            dictionary=dictionary,
-            coherence='u_mass'
-        )
-
-        score = coherence_model.get_coherence()
-
+        topics = {topic_id: self.model.get_topic(topic_id)[:top_n]
+                  if self.model.get_topic(topic_id) else []
+                  for topic_id in sorted(set(self.model.topics_))
+                  if topic_id != -1}
+        score, self.coherence_audit = corpus.evaluate(topics)
         print(f"BERTopic U_Mass Coherence: {score:.4f}")
-
-        if excluded_topics > 0:
-            print(
-                f"Note: {excluded_topics} topics were excluded "
-                "because they had insufficient vocabulary overlap."
-            )
-
         return score
 
     def get_topics(
@@ -241,8 +180,7 @@ class BERTopicModel:
             if topic_id != -1:
                 keywords = self.model.get_topic(topic_id)
 
-                if keywords:
-                    topics_dict[topic_id] = keywords[:top_n]
+                topics_dict[topic_id] = keywords[:top_n] if keywords else []
 
         return topics_dict
 
@@ -286,9 +224,11 @@ class BERTopicModel:
 
         print("Generating topic distributions for all reviews...")
 
-        topics, probabilities = self.model.transform(
-            df[text_column].tolist()
-        )
+        texts = df[text_column].tolist()
+        if self.embedding_texts == texts and len(self.model.topics_) == len(texts):
+            topics, probabilities = self.model.topics_, None
+        else:
+            topics, probabilities = self.model.transform(texts)
 
         topic_ids = sorted(set(self.model.topics_) - {-1})
 
@@ -314,6 +254,8 @@ class BERTopicModel:
                     doc_dict[f'topic_{topic_id}'] = 0.0
 
             doc_dict['review_id'] = row.Index
+            if hasattr(row, "text"):
+                doc_dict["text"] = row.text
             
             doc_dict['rating'] = (
                 row.rating

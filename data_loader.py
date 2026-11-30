@@ -12,6 +12,7 @@ TextPreprocessor.
 """
 
 import csv
+import hashlib
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +38,79 @@ class AmazonReviewsDataLoader:
         "stars",
         "star rating",
     )
+
+    @classmethod
+    def sample_complete_file(cls, filepath, samples_per_rating=1000,
+                             random_state=42, chunksize=50000):
+        """Validate and hash-sample the complete file independently of row order."""
+        if samples_per_rating < 1:
+            raise ValueError("samples_per_rating must be at least 1.")
+        path = Path(filepath)
+        if not path.is_file():
+            raise FileNotFoundError(f"Review data file not found: {path}")
+        options = {}
+        if path.suffix.lower() == ".tsv":
+            options.update(sep="\t", quoting=csv.QUOTE_NONE)
+        header = pd.read_csv(path, nrows=0, **options)
+        text_col = cls._find_column(header, cls.TEXT_COLUMN_ALIASES, "review text")
+        rating_col = cls._find_column(header, cls.RATING_COLUMN_ALIASES, "star rating")
+        counts = dict(raw=0, missing_text=0, empty_text=0,
+                      invalid_rating=0, duplicates=0, valid_unique=0)
+        seen = set()
+        candidates = []
+        for chunk in pd.read_csv(path, usecols=[text_col, rating_col],
+                                 chunksize=chunksize, **options):
+            counts["raw"] += len(chunk)
+            for text, rating in zip(chunk[text_col], chunk[rating_col]):
+                if pd.isna(text):
+                    counts["missing_text"] += 1
+                    continue
+                text = str(text).strip()
+                if not text:
+                    counts["empty_text"] += 1
+                    continue
+                numeric = pd.to_numeric(rating, errors="coerce")
+                if pd.isna(numeric) or numeric not in (1, 2, 3, 4, 5):
+                    counts["invalid_rating"] += 1
+                    continue
+                rating = int(numeric)
+                review_id = hashlib.sha256(
+                    f"{rating}\0{text}".encode("utf-8")
+                ).hexdigest()
+                if review_id in seen:
+                    counts["duplicates"] += 1
+                    continue
+                seen.add(review_id)
+                counts["valid_unique"] += 1
+                priority = hashlib.sha256(
+                    f"{random_state}\0{review_id}".encode("ascii")
+                ).hexdigest()
+                candidates.append((priority, review_id, text, rating))
+            # Keep only the best candidates per rating after each chunk.
+            candidates.sort()
+            per_rating = {rating: 0 for rating in range(1, 6)}
+            kept = []
+            for item in candidates:
+                rating = item[3]
+                if per_rating[rating] < samples_per_rating:
+                    kept.append(item)
+                    per_rating[rating] += 1
+            candidates = kept
+        if not candidates:
+            raise ValueError("No valid reviews remain after cleaning.")
+        result = pd.DataFrame(
+            [(text, rating) for _, _, text, rating in candidates],
+            columns=["text", "rating"],
+        )
+        counts["final"] = len(result)
+        manifest = {
+            "source": str(path.resolve()), "seed": random_state,
+            "samples_per_rating": samples_per_rating,
+            "id_definition": "sha256 of integer rating, NUL, stripped text (UTF-8)",
+            "selection": "lowest sha256(seed, NUL, review_id) per rating",
+            "counts": counts, "review_ids": [item[1] for item in candidates],
+        }
+        return result, manifest
 
     @staticmethod
     def _normalized_column_lookup(df: pd.DataFrame) -> dict:

@@ -21,10 +21,187 @@ from typing import Any, Dict, List, Tuple, Optional
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from gensim.corpora import Dictionary
+from gensim.models import CoherenceModel
+from sklearn.feature_extraction.text import CountVectorizer
+from scipy.optimize import linear_sum_assignment
+
+
+class SharedCoherenceCorpus:
+    """Unfiltered, phrase-aware evaluation vocabulary shared by both models."""
+
+    def __init__(self, texts):
+        analyzer = CountVectorizer(
+            stop_words="english", ngram_range=(1, 2)
+        ).build_analyzer()
+        documents = [analyzer(text) for text in texts]
+        self.dictionary = Dictionary(documents)
+        if not self.dictionary:
+            raise ValueError("The evaluation corpus has no terms.")
+        self.corpus = [self.dictionary.doc2bow(doc) for doc in documents]
+
+    def evaluate(self, topics):
+        """Return macro U_Mass and an audit row for every supplied topic."""
+        rows, retained_topics, retained_ids = [], [], []
+        for topic_id, terms in sorted(topics.items()):
+            words = [str(term[0] if isinstance(term, (tuple, list)) else term)
+                     for term in terms]
+            retained = list(dict.fromkeys(
+                word for word in words if word in self.dictionary.token2id
+            ))
+            excluded = [word for word in words if word not in self.dictionary.token2id]
+            duplicates = [word for index, word in enumerate(words)
+                          if word in words[:index] and word in self.dictionary.token2id]
+            eligible = len(retained) >= 2
+            rows.append({
+                "topic_id": topic_id, "keywords": words,
+                "retained_keywords": retained, "excluded_keywords": excluded,
+                "duplicate_keywords": duplicates,
+                "retained_count": len(retained), "excluded_count": len(excluded),
+                "included": eligible,
+                "exclusion_reason": "" if eligible else "fewer than two distinct retained keywords",
+                "coherence": np.nan,
+            })
+            if eligible:
+                retained_topics.append(retained)
+                retained_ids.append(len(rows) - 1)
+        if retained_topics:
+            model = CoherenceModel(
+                topics=retained_topics, corpus=self.corpus,
+                dictionary=self.dictionary, coherence="u_mass",
+            )
+            scores = model.get_coherence_per_topic()
+            for index, score in zip(retained_ids, scores):
+                rows[index]["coherence"] = float(score)
+        audit = pd.DataFrame(rows)
+        # A partial average must never masquerade as an all-topic score.
+        score = (float(audit["coherence"].mean())
+                 if len(audit) and audit["included"].all() else np.nan)
+        return score, audit
 
 
 class ModelEvaluator:
     """Evaluates and compares LDA and BERTopic models."""
+
+    @staticmethod
+    def topic_quality(topics, distribution, redundancy_threshold=0.5):
+        """Top-descriptor diversity, pairwise Jaccard redundancy and sizes."""
+        words = [set(str(term[0]).lower() for term in terms if term[0])
+                 for terms in topics.values()]
+        descriptor_words = [str(term[0]).lower().split()
+                            for terms in topics.values() for term in terms if term[0]]
+        total = sum(len(parts) for parts in descriptor_words)
+        unique = len({word for parts in descriptor_words for word in parts})
+        pairs = []
+        ids = list(topics)
+        for i in range(len(words)):
+            for j in range(i + 1, len(words)):
+                union = words[i] | words[j]
+                similarity = len(words[i] & words[j]) / len(union) if union else 0
+                if similarity >= redundancy_threshold:
+                    pairs.append((ids[i], ids[j], similarity))
+        sizes = {topic_id: int((distribution[f"topic_{topic_id}"] > 0).sum())
+                 for topic_id in ids}
+        return {"diversity": unique / total if total else np.nan,
+                "redundant_pairs": pairs, "topic_sizes": sizes,
+                "redundancy_jaccard_threshold": redundancy_threshold}
+
+    @staticmethod
+    def topic_stability(first, second):
+        """Mean optimally matched Jaccard similarity, penalizing unmatched topics."""
+        left = [set(term[0] for term in terms) for terms in first.values()]
+        right = [set(term[0] for term in terms) for terms in second.values()]
+        if not left or not right:
+            raise ValueError("Both runs must contain topics.")
+        similarities = np.array([
+            [len(a & b) / len(a | b) if a | b else 0 for b in right]
+            for a in left
+        ])
+        rows, cols = linear_sum_assignment(-similarities)
+        return float(similarities[rows, cols].sum() / max(len(left), len(right)))
+
+    @staticmethod
+    def blind_worksheets(lda_topics, bertopic_topics, lda_dist, bertopic_dist,
+                         seed=42, top_n_reviews=5):
+        """Prepare two identical independent worksheets and a separate key."""
+        frames = [
+            ModelEvaluator.build_topic_inspection_worksheet(
+                name, topics, dist, top_n_reviews=top_n_reviews
+            )
+            for name, topics, dist in (
+                ("LDA", lda_topics, lda_dist),
+                ("BERTopic", bertopic_topics, bertopic_dist),
+            )
+        ]
+        combined = pd.concat(frames, ignore_index=True)
+        key = combined[["model", "topic_id"]].drop_duplicates().sample(
+            frac=1, random_state=seed
+        ).reset_index(drop=True)
+        key["blind_id"] = [f"T{i + 1:03d}" for i in range(len(key))]
+        worksheet = combined.merge(key, on=["model", "topic_id"], validate="many_to_one")
+        worksheet["keywords"] = worksheet["keywords"].str.replace(
+            r" \([-+0-9.eE]+\)", "", regex=True
+        )
+        worksheet = worksheet.drop(columns=["model", "topic_id", "topic_probability_or_weight"]).sort_values(
+            ["blind_id", "representative_review_rank"]
+        ).reset_index(drop=True)
+        for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
+            worksheet[f"score_{criterion}"] = np.nan
+        return worksheet, key
+
+    @staticmethod
+    def summarize_human_scores(first, second):
+        """Compare independent topic-level 1–5 scores; blanks remain unscored."""
+        criteria = ("coherence", "interpretability", "aspect_relevance", "redundancy")
+        reports = []
+        for criterion in criteria:
+            column = f"score_{criterion}"
+            tables = []
+            for frame in (first, second):
+                scores = frame[["blind_id", column]].dropna()
+                scores[column] = pd.to_numeric(scores[column], errors="raise")
+                if not scores[column].between(1, 5).all() or (scores[column] % 1 != 0).any():
+                    raise ValueError(f"{column} scores must be integers from 1 to 5.")
+                if (scores.groupby("blind_id")[column].nunique() > 1).any():
+                    raise ValueError(f"Conflicting {column} scores for a topic.")
+                tables.append(scores.drop_duplicates("blind_id"))
+            joined = tables[0].merge(tables[1], on="blind_id", suffixes=("_1", "_2"))
+            for _, row in joined.iterrows():
+                reports.append({"blind_id": row["blind_id"], "criterion": criterion,
+                                "researcher_1": row[f"{column}_1"],
+                                "researcher_2": row[f"{column}_2"],
+                                "agreement": row[f"{column}_1"] == row[f"{column}_2"],
+                                "absolute_difference": abs(row[f"{column}_1"] - row[f"{column}_2"])})
+        return pd.DataFrame(reports, columns=["blind_id", "criterion", "researcher_1",
+                                             "researcher_2", "agreement", "absolute_difference"])
+
+    @staticmethod
+    def save_human_evaluation(first_path, second_path, output_dir):
+        """Save paired ratings, disagreements and agreement summaries."""
+        first, second = pd.read_csv(first_path), pd.read_csv(second_path)
+        if set(first["blind_id"]) != set(second["blind_id"]):
+            raise ValueError("The worksheets must contain the same blinded topics.")
+        detail = ModelEvaluator.summarize_human_scores(first, second)
+        total_topics = first["blind_id"].nunique()
+        criteria = ("coherence", "interpretability", "aspect_relevance", "redundancy")
+        summary = []
+        for criterion in criteria:
+            rows = detail[detail["criterion"] == criterion]
+            summary.append({
+                "criterion": criterion, "total_topics": total_topics,
+                "paired_topics": len(rows),
+                "unpaired_topics": total_topics - len(rows),
+                "exact_agreement": rows["agreement"].mean() if len(rows) else np.nan,
+                "mean_absolute_difference": rows["absolute_difference"].mean() if len(rows) else np.nan,
+            })
+        destination = Path(output_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        detail.to_csv(destination / "human_score_details.csv", index=False)
+        detail.loc[detail["agreement"] == False].to_csv(
+            destination / "human_disagreements.csv", index=False
+        )
+        pd.DataFrame(summary).to_csv(destination / "human_agreement.csv", index=False)
+        return detail, pd.DataFrame(summary)
 
     @staticmethod
     def _fmt_num(value: Any, decimals: int = 4) -> str:
@@ -286,7 +463,7 @@ class ModelEvaluator:
             column = f"topic_{topic_id}"
 
             if column not in topic_distribution_df.columns:
-                continue
+                raise ValueError(f"Topic {topic_id} has no distribution column.")
 
             scores = pd.to_numeric(
                 topic_distribution_df[column], errors="coerce"
@@ -296,6 +473,16 @@ class ModelEvaluator:
             associated_scores = scores.loc[scores > 0]
 
             if associated.empty:
+                rows.append({
+                    "model": model_name, "topic_id": topic_id,
+                    "keywords": ModelEvaluator._topic_terms_to_text(terms),
+                    "topic_prevalence_pct": 0.0,
+                    "representative_review_rank": np.nan,
+                    "topic_probability_or_weight": np.nan,
+                    "rating": np.nan, "representative_review": "",
+                    "human_topic_label": "", "human_interpretation": "",
+                    "coherence_observation": "", "is_topic_coherent": "",
+                })
                 continue
 
             # Select the most representative reviews by topic weight.
@@ -374,7 +561,7 @@ class ModelEvaluator:
                 report.append("  Not available.")
                 return
 
-            required = {"topic_id", "one_star_percentage"}
+            required = {"topic_id", "pct_of_one_star_reviews"}
             if not required.issubset(frame.columns):
                 report.append(
                     "  DataFrame does not contain the expected "
@@ -383,11 +570,11 @@ class ModelEvaluator:
                 return
 
             for _, row in frame.sort_values(
-                "one_star_percentage", ascending=False
+                "pct_of_one_star_reviews", ascending=False
             ).iterrows():
                 report.append(
                     f"  Topic {row['topic_id']}: "
-                    f"{fmt(row['one_star_percentage'], 2)}%"
+                    f"{fmt(row['pct_of_one_star_reviews'], 2)}%"
                 )
 
         report.extend([
@@ -440,6 +627,15 @@ class ModelEvaluator:
         report.append("BERTopic:")
         report.append(f"  Topic Count: {bertopic_topic_count or 'N/A'}")
         report.append(f"  Coherence: {fmt(bertopic_coherence)}")
+        for label, results in (("LDA", lda_results), ("BERTopic", bertopic_results)):
+            quality = results.get("topic_quality")
+            if quality:
+                report.append(
+                    f"{label} diversity: {fmt(quality['diversity'])}; "
+                    f"near-duplicate pairs: {len(quality['redundant_pairs'])}; "
+                    f"mean seed stability: {fmt(results.get('stability'))}"
+                )
+                report.append(f"  Topic sizes: {quality['topic_sizes']}")
 
         if (
             lda_coherence is not None
@@ -493,8 +689,9 @@ class ModelEvaluator:
             )
 
         report.append(
-            "Note: Interpret cross-model coherence comparisons cautiously "
-            "if the models use different tokenization or vocabulary coverage."
+            "Both models use the same evaluation corpus and top-10 U_Mass rules. "
+            "Consult keyword audit files for coverage; scores may still be biased "
+            "by excluded keywords. An ineligible topic makes the overall score N/A."
         )
         report.append("")
 
@@ -526,7 +723,7 @@ class ModelEvaluator:
         report.append("")
 
         # Negative drivers
-        add_section("NEGATIVE REVIEW DRIVERS")
+        add_section("NEGATIVE RATING ASSOCIATIONS (NOT CAUSAL)")
 
         for label, results in (
             ("LDA", lda_results),
@@ -545,6 +742,17 @@ class ModelEvaluator:
                         f"    Impact score: "
                         f"{fmt(driver.get('impact_score'))}"
                     )
+                    if "negative_rate_difference" in driver.index:
+                        report.append(
+                            "    P(negative|topic) - P(negative|other): "
+                            f"{fmt(driver.get('negative_rate_difference'))} "
+                            f"(95% CI {fmt(driver.get('difference_ci_lower'))}, "
+                            f"{fmt(driver.get('difference_ci_upper'))})"
+                        )
+                        report.append(
+                            "    Higher negative rate than other topics: "
+                            f"{driver.get('is_negative_association', 'N/A')}"
+                        )
                     if "pct_negative_reviews" in driver.index:
                         report.append(
                             "    Percentage of negative reviews: "
@@ -565,9 +773,8 @@ class ModelEvaluator:
             "BERTopic", bertopic_results.get("one_star_percentages")
         )
         report.append(
-            "Note: LDA topic memberships can overlap, so its percentages "
-            "may sum to more than 100%. BERTopic assignments may be exclusive "
-            "when using hard clustering."
+            "Primary results use exactly one dominant topic per review for both "
+            "models. LDA soft-membership results are supplementary."
         )
         report.append("")
 

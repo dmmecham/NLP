@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -8,6 +10,9 @@ from bertopic.backend import BaseEmbedder
 from sentence_transformers import SentenceTransformer, models
 
 from bertopic_model import BERTopicModel
+from lda_model import LDATopicModel
+from pipeline import AspectSentimentPipeline
+from evaluation import SharedCoherenceCorpus
 
 
 TEXTS = [
@@ -45,6 +50,64 @@ class IdentityReducer:
 
 
 class BERTopicModelTest(unittest.TestCase):
+    def test_pipeline_evaluation_with_real_models_and_local_embeddings(self):
+        texts = TEXTS * 3
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+            pipeline.output_dir = Path(directory)
+            pipeline.df = pd.DataFrame({
+                "text": texts, "text_cleaned": texts,
+                "tokens": [text.split() for text in texts],
+                "rating": [1, 2, 1, 4, 5, 5] * 3,
+            })
+            pipeline.evaluation_corpus = SharedCoherenceCorpus(texts)
+            pipeline.coherence_comparison = None
+            pipeline.lda_model = LDATopicModel()
+            pipeline.bertopic_model = BERTopicModel()
+            pipeline.bertopic_model.embeddings = np.tile(EMBEDDINGS, (3, 1))
+            pipeline.bertopic_model.embedding_texts = texts
+            pipeline.bertopic_model._sentence_model = TestEmbedder()
+
+            def create_bertopic(**kwargs):
+                kwargs["embedding_model"] = TestEmbedder()
+                kwargs["umap_model"] = IdentityReducer()
+                return BERTopic(**kwargs)
+
+            with patch("bertopic_model.BERTopic", side_effect=create_bertopic):
+                pipeline.train_lda(num_topics=2)
+                pipeline.train_bertopic(num_topics=2)
+                pipeline.analyze_sentiment_lda()
+                pipeline.analyze_sentiment_bertopic()
+                results = pipeline.evaluate_and_compare()
+            self.assertEqual(len(pd.read_csv(Path(directory) / "topic_stability.csv")), 6)
+            self.assertTrue((Path(directory) / "human_worksheet_1.csv").is_file())
+            self.assertTrue((Path(directory) / "bertopic_representation_comparison.csv").is_file())
+            for name in ("lda", "bertopic"):
+                distribution = results[name]["topic_quality"]["topic_sizes"]
+                self.assertEqual(sum(distribution.values()), len(texts))
+
+    def test_representation_removes_stopwords_but_keeps_phrases(self):
+        texts = ["the battery life is good", "the battery life is long",
+                 "the screen quality is good", "the screen quality is sharp"]
+        model = BERTopicModel()
+        model.embeddings = EMBEDDINGS[:4]
+        model.embedding_texts = texts
+        model._sentence_model = TestEmbedder()
+
+        def create_bertopic(**kwargs):
+            kwargs["embedding_model"] = TestEmbedder()
+            kwargs["umap_model"] = IdentityReducer()
+            return BERTopic(**kwargs)
+
+        with patch("bertopic_model.BERTopic", side_effect=create_bertopic):
+            model.train(texts, num_topics=2)
+        vectorizer = model.model.vectorizer_model
+        features = set(vectorizer.get_feature_names_out())
+        self.assertNotIn("the", features)
+        self.assertNotIn("is", features)
+        self.assertIn("battery life", features)
+        self.assertIn("screen quality", features)
+
     def test_embedding_model_device_and_reuse(self):
         for cuda_available, expected_device in ((True, "cuda"), (False, None)):
             with self.subTest(cuda_available=cuda_available):
@@ -126,6 +189,9 @@ class BERTopicModelTest(unittest.TestCase):
         for index, topic in enumerate(topics):
             self.assertEqual(distribution.loc[index, f"topic_{topic}"], 1.0)
         self.assertEqual(distribution["rating"].tolist(), reviews["rating"].tolist())
+        with patch.object(model.model, "transform", side_effect=AssertionError("unexpected prediction")):
+            training_distribution = model.get_review_topic_distribution(reviews)
+        self.assertEqual(training_distribution[["topic_0", "topic_1"]].values.argmax(axis=1).tolist(), topics)
 
     def test_outliers_and_noncontiguous_topics(self):
         model = BERTopicModel()
