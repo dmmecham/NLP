@@ -315,6 +315,8 @@ class LDATopicModel:
             raise ValueError("LDA dictionary is unavailable.")
 
         bow = self.dictionary.doc2bow(tokenized_text)
+        if not bow:
+            raise ValueError("Document has no terms in the filtered LDA dictionary.")
 
         return self.model.get_document_topics(
             bow,
@@ -323,6 +325,12 @@ class LDATopicModel:
 
     @staticmethod
     def _infer_corpus(model, corpus, seed):
+        empty_count = sum(not bow for bow in corpus)
+        if empty_count:
+            raise ValueError(
+                f"{empty_count} documents have no terms in the filtered LDA dictionary; "
+                "exclude or explicitly classify them before inference."
+            )
         state = model.random_state
         model.random_state = np.random.RandomState(seed)
         try:

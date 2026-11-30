@@ -39,13 +39,25 @@ class ModelEvaluatorTest(unittest.TestCase):
         selected, ranked = ModelEvaluator.select_topic_counts(table)
         self.assertEqual(selected, {"lda": 7, "bertopic": 5})
         self.assertTrue(ranked["lda_eligible"].all())
-        matched, _ = ModelEvaluator.select_topic_counts(table, mode="matched")
+        self.assertIn("lda_coherence_percentile_rank", ranked)
+        row = ranked.set_index("num_topics").loc[7]
+        self.assertAlmostEqual(row["lda_selection_score"], (
+            row["lda_coherence_percentile_rank"] + row["lda_diversity_percentile_rank"]
+            + row["lda_min_topic_size_percentile_rank"]) / 3)
+        matched, matched_ranks = ModelEvaluator.select_topic_counts(table, mode="matched")
         self.assertEqual(matched["lda"], matched["bertopic"])
+        self.assertIn("joint_score", matched_ranks)
+        unmatched = table.copy()
+        unmatched.loc[0, "bertopic_min_topic_size"] = 0
+        _, audited = ModelEvaluator.select_topic_counts(unmatched, mode="matched")
+        self.assertEqual(audited.loc[0, "lda_eligibility_reason"], "ineligible_other_model")
         table["lda_min_topic_size"] = 0
         with self.assertRaisesRegex(ValueError, "No eligible"):
             ModelEvaluator.select_topic_counts(table)
         selected, _ = ModelEvaluator.select_topic_counts(table, models=("bertopic",))
         self.assertEqual(selected["bertopic"], 5)
+        _, audit = ModelEvaluator.select_topic_counts(table, models=())
+        self.assertTrue(audit["lda_eligibility_reason"].str.contains("empty_topic").all())
 
     def test_umass_known_frequencies_and_ineligible_topic_diagnostics(self):
         corpus = SharedCoherenceCorpus([
@@ -113,6 +125,9 @@ class ModelEvaluatorTest(unittest.TestCase):
         self.assertEqual(first["p_negative_given_topic"], 1)
         self.assertEqual(first["p_negative_given_not_topic"], .5)
         self.assertEqual(first["negative_rate_difference"], .5)
+        self.assertEqual(first["association_class"], "uncertain")
+        self.assertFalse(first["is_negative_association"])
+        self.assertTrue(first["point_estimate_positive"])
         self.assertLess(first["difference_ci_lower"], .5)
         self.assertGreater(first["difference_ci_upper"], .5)
         self.assertEqual(first["topic_prevalence"], .5)
@@ -137,11 +152,35 @@ class ModelEvaluatorTest(unittest.TestCase):
         self.assertAlmostEqual(row["negative_rate_difference"], 1.)
         self.assertAlmostEqual(row["difference_ci_lower"], 0.069981, places=5)
         self.assertAlmostEqual(row["difference_ci_upper"], 1.)
+        self.assertEqual(row["association_class"], "positive_interval")
         all_one = frame.assign(topic_0=1, topic_1=0)
         stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(all_one)
         row = AspectSentimentAnalyzer.identify_negative_drivers(all_one, stats).iloc[0]
         self.assertTrue(pd.isna(row["p_negative_given_not_topic"]))
         self.assertTrue(pd.isna(row["difference_ci_lower"]))
+        self.assertEqual(row["association_class"], "unestimable")
+
+    def test_association_and_negative_prevalence_rankings_are_separate(self):
+        frame = pd.DataFrame({
+            "topic_0": [1] * 90 + [0] * 10,
+            "topic_1": [0] * 90 + [1] * 10,
+            "rating": [1] * 40 + [5] * 50 + [1] * 10,
+        })
+        stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(frame)
+        associations = AspectSentimentAnalyzer.identify_negative_drivers(frame, stats)
+        self.assertEqual(associations.iloc[0]["topic_id"], 1)
+        self.assertEqual(associations.iloc[0]["association_class"], "positive_interval")
+        self.assertEqual(associations.iloc[1]["association_class"], "negative_interval")
+        from pipeline import AspectSentimentPipeline
+        pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline.output_dir = Path(directory)
+            pipeline._save_association_tables("lda", associations)
+            prevalence = pd.read_csv(Path(directory) / "lda_negative_review_prevalence.csv")
+            positive = pd.read_csv(Path(directory) / "lda_positive_associations.csv")
+            self.assertEqual(prevalence.iloc[0]["topic_id"], 0)
+            self.assertEqual(positive["topic_id"].tolist(), [1])
+            self.assertEqual(positive.iloc[0]["other_review_count"], 90)
 
     def test_quality_stability_and_blind_human_agreement(self):
         a = {0: [("battery", 1), ("power", .5)], 1: [("screen", 1), ("glass", .5)]}
@@ -176,6 +215,27 @@ class ModelEvaluatorTest(unittest.TestCase):
             self.assertEqual(summary.set_index("criterion").loc["coherence", "exact_agreement"], .75)
             self.assertEqual(len(pd.read_csv(Path(directory) / "human_disagreements.csv")), 1)
             self.assertEqual(summary.set_index("criterion").loc["topic_type", "exact_agreement"], .75)
+            second.loc[0, "keywords"] = "different topic"
+            second.to_csv(p2, index=False)
+            with self.assertRaisesRegex(ValueError, "different blinded"):
+                ModelEvaluator.save_human_evaluation(p1, p2, directory)
+
+    def test_human_type_aliases_and_disagreements(self):
+        first = pd.DataFrame({"blind_id": ["T1", "T2"],
+                              "topic_type": ["product_deficiency", "generic_sentiment"]})
+        second = pd.DataFrame({"blind_id": ["T1", "T2"],
+                               "topic_type": ["product_defect", "other"]})
+        for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
+            first[f"score_{criterion}"] = 4
+            second[f"score_{criterion}"] = 4
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"{n}.csv" for n in (1, 2)]
+            first.to_csv(paths[0], index=False)
+            second.to_csv(paths[1], index=False)
+            _, summary = ModelEvaluator.save_human_evaluation(*paths, directory)
+            self.assertEqual(summary.set_index("criterion").loc["topic_type", "exact_agreement"], .5)
+            disagreement = pd.read_csv(Path(directory) / "human_topic_type_disagreements.csv")
+            self.assertEqual(disagreement["blind_id"].tolist(), ["T2"])
 
     def test_comparison_visualization_plots_both_models(self):
         lda = pd.DataFrame({"topic_id": [0, 1], "avg_rating": [2.5, 4.0]})

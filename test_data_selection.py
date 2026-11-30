@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 import runpy
 import tempfile
@@ -10,9 +11,37 @@ import pandas as pd
 
 from pipeline import AspectSentimentPipeline
 from data_loader import AmazonReviewsDataLoader
+from lda_model import LDATopicModel
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    def test_empty_lda_bags_excluded_from_both_models_cohort(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+            pipeline.output_dir = Path(directory)
+            pipeline.lda_model = LDATopicModel()
+            pipeline.df = pd.DataFrame({
+                "text": ["a", "b", "c", "d"], "rating": [1, 2, 4, 5],
+                "text_cleaned": ["battery screen", "battery charger", "screen charger", "unique"],
+                "tokens": [["battery", "screen"], ["battery", "charger"],
+                           ["screen", "charger"], ["unique"]],
+            })
+            pipeline.preprocessor = Mock()
+            pipeline.preprocessor.process_reviews_df.return_value = pipeline.df.copy()
+            pipeline.dataset_selection = {"review_ids": ["a", "b", "c", "d"]}
+            result = pipeline.preprocess_data()
+            self.assertEqual(result.index.tolist(), [0, 1, 2])
+            self.assertEqual(len(pipeline.evaluation_corpus.corpus), 3)
+            self.assertEqual(pipeline.analysis_cohort["excluded_empty_lda_bow"], 1)
+            audit = pd.read_csv(Path(directory) / "analysis_cohort.csv")
+            self.assertEqual(audit.loc[~audit["included"], "sample_review_hash"].tolist(), ["d"])
+            pipeline.lda_model.model = Mock()
+            with self.assertRaisesRegex(ValueError, "no terms"):
+                pipeline.lda_model.get_document_topics(["unique"])
+            with self.assertRaisesRegex(ValueError, "1 documents"):
+                pipeline.lda_model.get_review_topic_distribution(pd.DataFrame({"tokens": [["unique"]]}))
+
     def test_selected_counts_feed_final_training_and_overrides(self):
         table = pd.DataFrame({
             "num_topics": [5, 7],
@@ -41,6 +70,9 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     pipeline.run_full_pipeline(use_demo=True, optimize_lda=True, **kwargs)
                     self.assertEqual(mocks["train_lda"].call_args.kwargs["num_topics"], expected[0])
                     self.assertEqual(mocks["train_bertopic"].call_args.kwargs["num_topics"], expected[1])
+                    policy = json.loads((Path(directory) / "topic_count_selection_policy.json").read_text())
+                    self.assertEqual(policy["metric_comparison"]["lda"]["selected"]["num_topics"], expected[0])
+                    self.assertEqual(policy["metric_comparison"]["bertopic"]["highest_coherence_eligible"]["num_topics"], 5)
 
     def test_complete_sampling_is_order_independent_and_audited(self):
         rows = pd.DataFrame({
@@ -68,8 +100,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
 
     def run_pipeline(self, **kwargs):
         pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
-        pipeline.output_dir = Path("unused")
-        with patch.multiple(
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
             pipeline,
             preprocess_data=DEFAULT,
             train_lda=DEFAULT,
@@ -80,6 +111,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
             generate_visualizations=DEFAULT,
             save_experiment_manifest=DEFAULT,
         ):
+            pipeline.output_dir = Path(directory)
             pipeline.run_full_pipeline(**kwargs)
         return pipeline.df
 
@@ -143,6 +175,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
         self.assertEqual(args["sample_per_rating"], 1000)
         self.assertTrue(args["optimize_lda"])
         self.assertEqual(args["selection_mode"], "independent")
+        self.assertEqual(args["matched_topic_count"], 7)
         self.assertIsNone(args["num_topics"])
 
     def test_real_reviews_selected_final_count_runs_sweep(self):

@@ -129,8 +129,8 @@ def inspect_results(results_dir="results_electronics"):
     files_to_inspect = {
         "LDA aspect sentiment": "lda_aspect_sentiment.csv",
         "BERTopic aspect sentiment": "bertopic_aspect_sentiment.csv",
-        "LDA negative drivers": "lda_negative_drivers.csv",
-        "BERTopic negative drivers": "bertopic_negative_drivers.csv",
+        "LDA rating associations": "lda_rating_associations.csv",
+        "BERTopic rating associations": "bertopic_rating_associations.csv",
         "LDA one-star aspect percentages":
             "lda_one_star_aspect_percentages.csv",
         "BERTopic one-star aspect percentages":

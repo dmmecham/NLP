@@ -117,50 +117,70 @@ class ModelEvaluator:
         """Rank eligible candidates on coherence, descriptor diversity and minimum size."""
         if mode not in {"independent", "matched"}:
             raise ValueError("selection mode must be 'independent' or 'matched'.")
-        if not models or not set(models).issubset({"lda", "bertopic"}):
-            raise ValueError("models must contain 'lda' and/or 'bertopic'.")
-        if mode == "matched" and set(models) != {"lda", "bertopic"}:
+        if not set(models).issubset({"lda", "bertopic"}):
+            raise ValueError("models may contain only 'lda' and/or 'bertopic'.")
+        if mode == "matched" and models and set(models) != {"lda", "bertopic"}:
             raise ValueError("Matched selection requires both models.")
         ranked = comparison.copy()
         for model in ("lda", "bertopic"):
             metrics = [f"{model}_coherence", f"{model}_diversity",
                        f"{model}_min_topic_size"]
             values = ranked[metrics].apply(pd.to_numeric, errors="raise")
+            ranked[metrics] = values
             eligible = (np.isfinite(values).all(axis=1)
                         & (ranked[f"{model}_actual_topics"] == ranked["num_topics"])
                         & (values[f"{model}_min_topic_size"] > 0))
             ranked[f"{model}_eligible"] = eligible
+            ranked[f"{model}_eligibility_reason"] = [
+                "; ".join(reason for condition, reason in (
+                    (not finite, "nonfinite_metric"),
+                    (actual != requested, "topic_count_mismatch"),
+                    (not np.isfinite(size) or size <= 0, "empty_topic"),
+                ) if condition) or "eligible"
+                for finite, actual, requested, size in zip(
+                    np.isfinite(values).all(axis=1), ranked[f"{model}_actual_topics"],
+                    ranked["num_topics"], values[f"{model}_min_topic_size"])
+            ]
         if mode == "matched":
             eligible = ranked["lda_eligible"] & ranked["bertopic_eligible"]
+            ranked["jointly_eligible"] = eligible
+            for model in ("lda", "bertopic"):
+                affected = ranked[f"{model}_eligible"] & ~eligible
+                ranked.loc[affected, f"{model}_eligibility_reason"] = "ineligible_other_model"
             ranked["lda_eligible"] = eligible
             ranked["bertopic_eligible"] = eligible
         selections = {}
         for model in ("lda", "bertopic"):
             eligible = ranked[f"{model}_eligible"]
-            if not eligible.any():
-                if model in models:
-                    raise ValueError(f"No eligible {model} topic-count candidates; inspect the sweep.")
-                ranked[f"{model}_selection_score"] = np.nan
-                continue
             metrics = [f"{model}_coherence", f"{model}_diversity",
                        f"{model}_min_topic_size"]
             ranked[f"{model}_selection_score"] = np.nan
+            for metric in metrics:
+                ranked[f"{metric}_percentile_rank"] = np.nan
+            if not eligible.any():
+                if model in models:
+                    raise ValueError(f"No eligible {model} topic-count candidates; inspect the sweep.")
+                continue
+            ranks = ranked.loc[eligible, metrics].rank(pct=True, method="average")
+            for metric in metrics:
+                ranked.loc[eligible, f"{metric}_percentile_rank"] = ranks[metric]
             ranked.loc[eligible, f"{model}_selection_score"] = (
-                ranked.loc[eligible, metrics].rank(pct=True).mean(axis=1)
+                ranks.mean(axis=1)
             )
             best = ranked.loc[eligible].sort_values(
                 [f"{model}_selection_score", "num_topics"], ascending=[False, True]
             ).iloc[0]
             selections[model] = int(best["num_topics"])
         if mode == "matched":
-            candidates = ranked[ranked["lda_eligible"]].copy()
-            candidates["joint_score"] = (
-                candidates["lda_selection_score"] + candidates["bertopic_selection_score"]
+            ranked["joint_score"] = (
+                ranked["lda_selection_score"] + ranked["bertopic_selection_score"]
             ) / 2
-            best = candidates.sort_values(
-                ["joint_score", "num_topics"], ascending=[False, True]
-            ).iloc[0]
-            selections = {"lda": int(best["num_topics"]), "bertopic": int(best["num_topics"])}
+            candidates = ranked[ranked["jointly_eligible"]]
+            if not candidates.empty:
+                best = candidates.sort_values(
+                    ["joint_score", "num_topics"], ascending=[False, True]
+                ).iloc[0]
+                selections = {"lda": int(best["num_topics"]), "bertopic": int(best["num_topics"])}
         return selections, ranked
 
     @staticmethod
@@ -265,6 +285,15 @@ class ModelEvaluator:
         first, second = pd.read_csv(first_path), pd.read_csv(second_path)
         if set(first["blind_id"]) != set(second["blind_id"]):
             raise ValueError("The worksheets must contain the same blinded topics.")
+        identity = ["keywords", "representative_review_rank", "rating", "representative_review"]
+        if any(column in first or column in second for column in identity):
+            if not all(column in first and column in second for column in identity):
+                raise ValueError("Both worksheets must contain the same topic and review details.")
+            columns = ["blind_id", *identity]
+            left = first[columns].sort_values(columns[:3]).reset_index(drop=True)
+            right = second[columns].sort_values(columns[:3]).reset_index(drop=True)
+            if not left.equals(right):
+                raise ValueError("The worksheets contain different blinded topic or review details.")
         detail = ModelEvaluator.summarize_human_scores(first, second)
         total_topics = first["blind_id"].nunique()
         criteria = ("coherence", "interpretability", "aspect_relevance", "redundancy")
@@ -278,13 +307,17 @@ class ModelEvaluator:
                 "exact_agreement": rows["agreement"].mean() if len(rows) else np.nan,
                 "mean_absolute_difference": rows["absolute_difference"].mean() if len(rows) else np.nan,
             })
-        categories = {"product_category", "product_feature", "product_deficiency",
-                      "generic_sentiment", "unrelated", "mixed"}
+        categories = {"product_category", "product_feature", "product_defect",
+                      "general_sentiment", "other", "mixed"}
+        legacy_labels = {"product_deficiency": "product_defect",
+                         "generic_sentiment": "general_sentiment",
+                         "unrelated": "other"}
         classified = []
         for frame in (first, second):
             labels = frame[["blind_id", "topic_type"]].dropna().copy()
             labels["topic_type"] = labels["topic_type"].astype(str).str.strip()
             labels = labels[labels["topic_type"] != ""]
+            labels["topic_type"] = labels["topic_type"].replace(legacy_labels)
             if not labels["topic_type"].isin(categories).all():
                 raise ValueError(f"topic_type must be one of {sorted(categories)}.")
             if (labels.groupby("blind_id")["topic_type"].nunique() > 1).any():
@@ -303,6 +336,9 @@ class ModelEvaluator:
             destination / "human_disagreements.csv", index=False
         )
         types.to_csv(destination / "human_topic_types.csv", index=False)
+        types.loc[types["agreement"] == False].to_csv(
+            destination / "human_topic_type_disagreements.csv", index=False
+        )
         pd.DataFrame(summary).to_csv(destination / "human_agreement.csv", index=False)
         return detail, pd.DataFrame(summary)
 
@@ -833,7 +869,8 @@ class ModelEvaluator:
         report.append(
             "Rates, prevalence, and intervals describe the analyzed sample. "
             "Rating-balanced sampling changes these quantities; intervals do not "
-            "adjust for the sampling design or model fitting."
+            "adjust for the sampling design, model fitting, multiple comparisons "
+            "or confounding. The legacy impact score is a prevalence heuristic."
         )
         report.append(
             "Topics are not confirmed product defects; use independent human topic-type assessments."
@@ -864,8 +901,8 @@ class ModelEvaluator:
                             f"{fmt(driver.get('difference_ci_upper'))})"
                         )
                         report.append(
-                            "    Higher negative rate than other topics: "
-                            f"{driver.get('is_negative_association', 'N/A')}"
+                            "    Interval classification (not a causal claim): "
+                            f"{driver.get('association_class', 'N/A')}"
                         )
                     if "pct_negative_reviews" in driver.index:
                         report.append(

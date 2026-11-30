@@ -50,6 +50,55 @@ class IdentityReducer:
 
 
 class BERTopicModelTest(unittest.TestCase):
+    def test_seed_stability_is_label_invariant_and_reuses_configuration(self):
+        pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+        pipeline.df = pd.DataFrame({"tokens": [["a"], ["a"], ["b"], ["b"]],
+                                   "text_cleaned": ["a", "a", "b", "b"]})
+        pipeline.evaluation_corpus = object()
+        pipeline.lda_model = Mock(random_state=42, workers=1, training_passes=10)
+        pipeline.lda_model._prepared_reviews = pipeline.df["tokens"].tolist()
+        pipeline.lda_topics = [
+            {"topic_id": 0, "terms": [("battery", 1)]},
+            {"topic_id": 1, "terms": [("screen", 1)]},
+        ]
+        base = pd.DataFrame({"topic_0": [1, 1, 0, 0], "topic_1": [0, 0, 1, 1]})
+        swapped = pd.DataFrame({"topic_0": [0, 0, 1, 1], "topic_1": [1, 1, 0, 0]})
+        pipeline.lda_sentiment = {"topic_distribution": base}
+        pipeline.bertopic_model = Mock(random_state=42, training_num_topics=2,
+                                       embedding_model_name="model", language="english")
+        pipeline.bertopic_model.model.topics_ = [0, 0, 1, 1]
+        pipeline.bertopic_topics = {0: [("battery", 1)], 1: [("screen", 1)]}
+        other_lda = Mock()
+        other_lda.get_topics.return_value = [
+            {"topic_id": 0, "terms": [("screen", 1)]},
+            {"topic_id": 1, "terms": [("battery", 1)]},
+        ]
+        other_lda.get_review_topic_distribution.return_value = swapped
+        other_bert = Mock()
+        other_bert.model.topics_ = [1, 1, 0, 0]
+        other_bert.get_topics.return_value = {1: [("battery", 1)], 0: [("screen", 1)]}
+        with patch("pipeline.LDATopicModel", return_value=other_lda), patch(
+            "pipeline.BERTopicModel", return_value=other_bert
+        ):
+            result = pipeline.measure_stability(seeds=(42, 43))
+            second = pipeline.measure_stability(seeds=(42, 43))
+        self.assertTrue((result["matched_jaccard"] == 1).all())
+        self.assertTrue((result["assignment_ari"] == 1).all())
+        pd.testing.assert_frame_equal(result, second)
+        other_lda.train.assert_called_once_with(pipeline.df["tokens"].tolist(), num_topics=2, passes=10)
+        self.assertIs(other_lda.dictionary, pipeline.lda_model.dictionary)
+        other_bert.train.assert_called_once()
+        pipeline._stability_cache = {}
+        other_lda.get_review_topic_distribution.return_value = pd.DataFrame({
+            "topic_0": [0, 0, 1, 0], "topic_1": [1, 1, 0, 1]
+        })
+        with patch("pipeline.LDATopicModel", return_value=other_lda), patch(
+            "pipeline.BERTopicModel", return_value=other_bert
+        ):
+            changed = pipeline.measure_stability(seeds=(42, 43)).set_index("model")
+        self.assertAlmostEqual(changed.loc["lda", "assignment_ari"], 0)
+        self.assertEqual(changed.loc["lda", "matched_jaccard"], 1)
+
     def test_topic_count_sweep_exports_quality_and_sizes(self):
         texts = TEXTS * 3
         with tempfile.TemporaryDirectory() as directory:
@@ -106,17 +155,23 @@ class BERTopicModelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
             pipeline.output_dir = Path(directory)
+            input_texts = texts + ["rareword"]
             pipeline.df = pd.DataFrame({
-                "text": texts, "text_cleaned": texts,
-                "tokens": [text.split() for text in texts],
-                "rating": [1, 2, 1, 4, 5, 5] * 3,
+                "text": input_texts, "text_cleaned": input_texts,
+                "tokens": [text.split() for text in input_texts],
+                "rating": [1, 2, 1, 4, 5, 5] * 3 + [1],
             })
-            pipeline.evaluation_corpus = SharedCoherenceCorpus(texts)
-            pipeline.coherence_comparison = None
             pipeline.lda_model = LDATopicModel()
             pipeline.bertopic_model = BERTopicModel()
+            pipeline.preprocessor = Mock()
+            pipeline.preprocessor.process_reviews_df.return_value = pipeline.df.copy()
+            pipeline.preprocess_data()
+            self.assertEqual(pipeline.analysis_cohort["excluded_empty_lda_bow"], 1)
+            self.assertEqual(len(pipeline.df), len(texts))
+            pipeline.coherence_comparison = None
             pipeline._bertopic_candidates = {}
             pipeline._bertopic_candidate_signature = None
+            pipeline.selection = {"mode": "independent", "lda": 3, "bertopic": 2}
             pipeline.bertopic_model.embeddings = np.tile(EMBEDDINGS, (3, 1))
             pipeline.bertopic_model.embedding_texts = texts
             pipeline.bertopic_model._sentence_model = TestEmbedder()
@@ -127,11 +182,29 @@ class BERTopicModelTest(unittest.TestCase):
                 return BERTopic(**kwargs)
 
             with patch("bertopic_model.BERTopic", side_effect=create_bertopic):
-                pipeline.train_lda(num_topics=2)
+                pipeline.compare_topic_counts(topic_range=[2, 3])
+                pipeline.train_lda(num_topics=3)
                 pipeline.train_bertopic(num_topics=2)
                 pipeline.analyze_sentiment_lda()
                 pipeline.analyze_sentiment_bertopic()
                 results = pipeline.evaluate_and_compare()
+                original_lda = pipeline.lda_model.model
+                original_bert = pipeline.bertopic_model.model
+                with patch.object(pipeline, "generate_visualizations"), patch.object(
+                    pipeline, "save_experiment_manifest"
+                ), patch.object(pipeline.lda_model, "train", side_effect=AssertionError("retrained")), \
+                        patch.object(pipeline.bertopic_model, "train", side_effect=AssertionError("retrained")):
+                    pipeline._run_matched_comparison(2)
+                self.assertIs(pipeline.lda_model.model, original_lda)
+                self.assertIs(pipeline.bertopic_model.model, original_bert)
+                self.assertEqual(pipeline.selection["mode"], "independent")
+                combined = pd.read_csv(Path(directory) / "independent_matched_summary.csv")
+                self.assertEqual(combined["topic_count"].tolist(), [3, 2, 2, 2])
+                self.assertEqual(combined["comparison_mode"].tolist(),
+                                 ["independent", "independent", "matched", "matched"])
+                self.assertTrue((Path(directory) / "matched_2" / "topic_stability.csv").is_file())
+                self.assertTrue((Path(directory) / "matched_2" / "human_worksheet_1.csv").is_file())
+                self.assertTrue((Path(directory) / "matched_2" / "lda_rating_associations.csv").is_file())
             stability = pd.read_csv(Path(directory) / "topic_stability.csv")
             self.assertEqual(len(stability), 6)
             self.assertTrue(stability["assignment_ari"].between(-1, 1).all())

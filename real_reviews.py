@@ -29,6 +29,9 @@ bertopic_count = selected_count("NLP_BERTOPIC_TOPIC_COUNT")
 mode = os.environ.get("NLP_TOPIC_SELECTION_MODE", "independent")
 if mode not in {"independent", "matched"}:
     raise ValueError("NLP_TOPIC_SELECTION_MODE must be 'independent' or 'matched'.")
+matched_count = selected_count("NLP_MATCHED_TOPIC_COUNT")
+if matched_count is None and mode == "independent":
+    matched_count = 7
 
 print("Fetching Amazon Electronics reviews from Kaggle...")
 reviews_path = kagglehub.dataset_download(
@@ -42,4 +45,5 @@ pipeline.run_full_pipeline(
     filepath=reviews_path, use_demo=False, num_topics=shared,
     lda_num_topics=lda_count, bertopic_num_topics=bertopic_count,
     selection_mode=mode, sample_per_rating=1000, optimize_lda=True,
+    matched_topic_count=matched_count,
 )

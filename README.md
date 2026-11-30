@@ -112,7 +112,11 @@ The script first runs the full 5, 7, 9, 11, 13, 15, 17, 19 topic-count
 sweep for both models, selects candidates using coherence, diversity and topic
 size, and runs the final analysis in `results_electronics/`. The automatic
 selection is exploratory, not proof of optimality. Review the metrics, audits,
-stability and human assessments before reporting conclusions. For example, to
+stability and human assessments before reporting conclusions. By default an
+additional matched seven-topic comparison is written to
+`results_electronics/matched_7/`; the independent analysis remains in the
+root directory. Set `NLP_MATCHED_TOPIC_COUNT` to another swept count to change
+it. For example, to
 override the counts independently in Colab:
 
 ```python
@@ -206,22 +210,26 @@ text,rating
 - `coherence_comparison.csv` - Coherence, diversity, actual topic counts and size ranges for the sweep
 - `topic_count_sizes.csv` - Per-topic assigned-review counts for each sweep configuration
 - `dataset_manifest.json` - Sampling seed, validation counts and sampled content IDs
+- `analysis_cohort.csv` - Sample review IDs, ratings, inclusion and exclusion reasons
 - `lda_topic_distribution.csv` - Dominant one-hot assignments (LDA)
 - `lda_soft_topic_distribution.csv`, `lda_soft_aspect_sentiment.csv` - Supplementary LDA soft-membership results
 - `lda_aspect_sentiment.csv` - Average ratings per topic (LDA)
-- `lda_negative_drivers.csv` - Topics ranked by association with negative reviews
+- `lda_rating_associations.csv`, `bertopic_rating_associations.csv` - All topic rate differences, intervals and classifications
+- `*_positive_associations.csv` - Positive point estimates ranked by difference, including uncertain estimates
+- `*_negative_review_prevalence.csv` - Topics ranked by share of negative reviews
 - `bertopic_topic_distribution.csv` - One-hot topic assignments for each review (BERTopic)
 - `bertopic_aspect_sentiment.csv` - Average ratings per topic (BERTopic)
-- `bertopic_negative_drivers.csv` - Topics ranked by association with negative reviews
+- `*_negative_drivers.csv` - Legacy filename for the complete association table, not a list of confirmed drivers
 - `COMPARISON_REPORT.txt` - Detailed comparison of both approaches
 - `comparison_sentiment.png` - Visual comparison of topic sentiment
-- `lda_negative_drivers.png` - LDA's top negative drivers
-- `bertopic_negative_drivers.png` - BERTopic's top negative drivers
+- `lda_negative_drivers.png`, `bertopic_negative_drivers.png` - Rate differences, not confirmed drivers
 - `*_coherence_audit*.csv` - Per-topic displayed, retained, excluded and duplicate keywords and scores
 - `bertopic_representation_comparison.csv` - Before/after keywords and overall coherence on fixed clusters
 - `topic_quality.json` - Diversity, topic sizes and near-duplicate pairs
 - `topic_stability.csv` - Pairwise seed stability
 - `topic_count_selection.csv` - Candidate eligibility and multi-metric ranks
+- `topic_count_selection_policy.json` - Criteria, thresholds, weights, tie-breaking, overrides and selected counts
+- `independent_matched_summary.csv` and `matched_7/` - Side-by-side summary and full separate matched analysis
 - `experiment_manifest.json` - Dataset identity, code hashes, versions, seeds and settings
 - `comparison_summary.csv`, `topic_summary.csv`, `representative_reviews.csv` - Analysis tables
 - `human_worksheet_1.csv`, `human_worksheet_2.csv` - Independent blinded assessment sheets
@@ -273,15 +281,27 @@ This changes LDA topics and the shared evaluation corpus compared with the
 previous `not_*` heuristic. All prior sweeps, comparisons, stability results
 and qualitative assessments must be rerun on the same sampled reviews.
 
-Primary rating statistics assign each review to exactly one topic: the
+The LDA dictionary is built on the sampled reviews before excluding any
+documents. Reviews with no words left in that filtered dictionary are then
+excluded from **both** models before training, coherence, stability and
+rating analysis. `analysis_cohort.csv` records the affected reviews and ratings;
+the experiment manifest reports sampled, excluded and analyzed counts.
+The dictionary is held fixed across stability seeds. This policy changes the
+analyzed sample and requires rerunning prior comparisons.
+
+Primary rating statistics assign each retained review to exactly one topic: the
 highest LDA probability (ties use the first topic column) or the BERTopic
 cluster. LDA's original distributions and overlapping threshold-based
-statistics are saved separately. For ratings of 1–2, the driver table ranks
+statistics are saved separately. For ratings of 1–2, the association table ranks
 `P(negative | topic) - P(negative | not topic)` and includes counts,
 prevalence and a 95% Newcombe/Wilson interval for the difference. The old
-prominence × prevalence impact score remains descriptive only. Estimates
-flag a topic as positively associated only when its rate difference is above
-zero; the interval shows the uncertainty in that estimate. Estimates
+prominence × prevalence impact score remains descriptive only. A positive
+point estimate is classified `positive_interval` only when its 95% interval
+is entirely above zero; an interval crossing or touching zero is `uncertain`.
+Negative intervals and unestimable comparisons are also labeled explicitly.
+These are exploratory interval classifications, not confirmed drivers, and
+positive estimates with uncertain intervals remain labeled as uncertain.
+The separate prevalence ranking answers a different question. Estimates
 describe this stratified sample, not population risks; intervals assume
 independent reviews and do not adjust for stratification, multiple testing,
 model fitting or confounding. Association is not causation.
@@ -301,13 +321,28 @@ With `optimize_lda=True` and no override, candidates must have finite
 coherence, the requested number of topics, and no empty dominant topic.
 Within each model, candidates are ranked on coherence, descriptor diversity
 and minimum topic size (higher is better), and the mean of their percentile
-ranks determines the selection; ties use the smaller count. Matched mode
+ranks determines the selection; ties in a metric receive average ranks, and
+ties in the final score use the smaller count. `topic_count_selection.csv`
+exports each eligible candidate's metric values, individual percentile ranks,
+score, and eligibility reasons; the policy file records weights and overrides.
+It also records the selected candidate's values and ranks beside those of the
+highest-coherence eligible candidate for each model.
+Matched mode
 averages both models' scores over candidates eligible for both. Equal metric
 weighting is a transparent heuristic, not a validated universal optimum.
+For example, a BERTopic count of nine can outrank five despite five having
+higher coherence if its diversity and minimum-size percentile ranks compensate.
+The specific historical LDA=7/BERTopic=9 choice cannot be reconstructed
+without that run's selection table and overrides; do not infer its numerical
+justification from this example. Rerun the sweep to record those details.
 Inspect the full sweep and use explicit `lda_num_topics` and
 `bertopic_num_topics` overrides as appropriate. `num_topics` sets both, while
 model-specific overrides take precedence. Matched runs require equal counts.
-Sweep candidates and embeddings are reused within a run, not across runs.
+Sweep candidates, embeddings and identical seed/configuration stability runs
+are reused within a run, not across runs. For programmatic independent plus
+matched analyses pass `matched_topic_count=7` to `run_full_pipeline`. The
+matched directory has its own full reports, associations, size distribution,
+seed pairs, worksheets and manifest; both use the same analysis cohort.
 
 ### Independent human assessment
 
@@ -318,7 +353,10 @@ interpretability and aspect relevance from 1 (poor) to 5 (excellent), and
 redundancy from 1 (distinct) to 5 (highly redundant). Enter one score per
 topic and criterion; repeated rows may be left blank or repeat the same score.
 Independently assign `topic_type` as `product_category`, `product_feature`,
-`product_deficiency`, `generic_sentiment`, `unrelated`, or `mixed`. A product
+`product_defect`, `general_sentiment`, `other`, or `mixed`. Previously completed
+worksheets using `product_deficiency`, `generic_sentiment`, or `unrelated`
+are accepted as aliases for `product_defect`, `general_sentiment`, and `other`.
+A product
 category is not a defect; leave a label blank when evidence is insufficient.
 LDA representatives are ranked by their original probabilities among
 dominant assignments; KMeans representatives are tied and chosen in input
@@ -336,6 +374,7 @@ ModelEvaluator.save_human_evaluation(
 
 This writes paired scores, disagreements and per-criterion exact agreement,
 mean absolute disagreement and unpaired counts, plus paired topic types.
+Topic-type disagreements are also saved separately.
 Resolve disagreements
 separately before opening the key. Human conclusions require completed
 independent assessments; the software does not fabricate them. Pipeline runs

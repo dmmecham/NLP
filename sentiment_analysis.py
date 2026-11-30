@@ -192,7 +192,7 @@ class AspectSentimentAnalyzer:
         threshold_stars: int = 2
     ) -> pd.DataFrame:
         """
-        Identify which topics/aspects most strongly correlate with negative ratings.
+        Describe topic-level associations with negative ratings in the sample.
 
         Args:
             topic_dist_df: DataFrame with topic probabilities and ratings
@@ -223,9 +223,10 @@ class AspectSentimentAnalyzer:
 
         results = []
 
-        for _, row in aspect_sentiment_df.iterrows():
-            topic_id = int(row['topic_id'])
-            topic_col = f'topic_{topic_id}'
+        sentiment_by_topic = aspect_sentiment_df.set_index("topic_id") if not aspect_sentiment_df.empty else None
+        topic_columns = [column for column in topic_dist_df if column.startswith("topic_")]
+        for topic_col in topic_columns:
+            topic_id = int(topic_col.split("_")[1])
 
             # Average topic prominence in negative reviews.
             avg_topic_prominence = negative_reviews[topic_col].mean()
@@ -251,6 +252,14 @@ class AspectSentimentAnalyzer:
             # Newcombe interval using Wilson score intervals for independent groups.
             diff_low = difference - np.sqrt((p_in-in_low)**2 + (out_high-p_out)**2)
             diff_high = difference + np.sqrt((in_high-p_in)**2 + (p_out-out_low)**2)
+            if not np.isfinite(difference):
+                classification = "unestimable"
+            elif diff_low > 0:
+                classification = "positive_interval"
+            elif diff_high < 0:
+                classification = "negative_interval"
+            else:
+                classification = "uncertain"
             keywords = ""
             if topic_keywords and topic_id in topic_keywords:
                 top_keywords = [
@@ -263,21 +272,27 @@ class AspectSentimentAnalyzer:
                 'keywords': keywords,
                 'avg_prominence_in_negative': avg_topic_prominence,
                 'pct_negative_reviews': pct_negative_with_topic,
-                'avg_rating': row['avg_rating'],
+                'avg_rating': (sentiment_by_topic.loc[topic_id, "avg_rating"]
+                               if sentiment_by_topic is not None and topic_id in sentiment_by_topic.index
+                               else np.nan),
                 'count_negative_mentions': topic_present,
                 'review_count': n_in,
+                'other_review_count': n_out,
+                'negative_review_count': len(negative_reviews),
+                'negative_other_count': out_count,
                 'topic_prevalence': n_in / len(topic_dist_df),
                 'p_negative_given_topic': p_in,
                 'p_negative_given_not_topic': p_out,
                 'negative_rate_difference': difference,
-                'is_negative_association': (
-                    bool(difference > 0) if np.isfinite(difference) else np.nan
-                ),
+                'point_estimate_positive': bool(difference > 0) if np.isfinite(difference) else np.nan,
+                'is_negative_association': classification == "positive_interval",
+                'association_class': classification,
                 'difference_ci_lower': diff_low,
                 'difference_ci_upper': diff_high,
                 'inference_scope': (
                     "sample only; interval assumes independent observations and "
-                    "does not adjust for rating-stratified sampling or model fitting"
+                    "does not adjust for rating-stratified sampling, model fitting, "
+                    "multiple comparisons or confounding; not causal"
                 ),
                 'impact_score': (
                     avg_topic_prominence * pct_negative_with_topic
@@ -286,8 +301,9 @@ class AspectSentimentAnalyzer:
 
         results_df = pd.DataFrame(results)
         results_df = results_df.sort_values(
-            'negative_rate_difference',
-            ascending=False
+            ['negative_rate_difference', 'topic_id'],
+            ascending=[False, True],
+            na_position="last"
         )
 
         return results_df
