@@ -62,5 +62,29 @@ class NltkResourceTests(unittest.TestCase):
                 TextPreprocessor._ensure_nltk_resource("corpora/wordnet", "wordnet")
 
 
+class LDAPreprocessingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.preprocessor = TextPreprocessor()
+
+    def test_surface_stopwords_do_not_become_lemmatization_artifacts(self):
+        tokens = self.preprocessor.preprocess_lda(
+            "It was used and was working. Batteries were charging."
+        )
+        self.assertNotIn("wa", tokens)
+        self.assertNotIn("work", tokens)
+        self.assertNotIn("use", tokens)
+        self.assertIn("battery", tokens)
+        self.assertIn("charge", tokens)
+
+    def test_negated_content_is_preserved_including_contractions(self):
+        tokens = self.preprocessor.preprocess_lda(
+            "It doesn't work. I can't use it. No battery life; never charges."
+        )
+        self.assertEqual(tokens, ["not_work", "not_use", "not_battery", "life", "not_charge"])
+        self.assertEqual(self.preprocessor.preprocess_lda("Not. Battery works."),
+                         ["not", "battery"])
+
+
 if __name__ == "__main__":
     unittest.main()

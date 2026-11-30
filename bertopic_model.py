@@ -147,7 +147,8 @@ class BERTopicModel:
     def calculate_coherence(
         self,
         tokenized_texts,
-        top_n: int = 10
+        top_n: int = 10,
+        label: str = "BERTopic"
     ) -> float:
         """Evaluate displayed keywords using the shared U_Mass procedure."""
         if self.model is None:
@@ -163,7 +164,8 @@ class BERTopicModel:
                   for topic_id in sorted(set(self.model.topics_))
                   if topic_id != -1}
         score, self.coherence_audit = corpus.evaluate(topics)
-        print(f"BERTopic U_Mass Coherence: {score:.4f}")
+        corpus.report_audit(label, self.coherence_audit)
+        print(f"{label} U_Mass Coherence: {score:.4f}")
         return score
 
     def get_topics(

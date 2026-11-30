@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from gensim import corpora, models
 from gensim.models import CoherenceModel
-from evaluation import SharedCoherenceCorpus
+from evaluation import ModelEvaluator, SharedCoherenceCorpus
 
 import logging
 
@@ -172,6 +172,7 @@ class LDATopicModel:
         topics = {topic["topic_id"]: topic["terms"]
                   for topic in self.get_topics(num_words=top_n)}
         score, self.coherence_audit = evaluation_corpus.evaluate(topics)
+        evaluation_corpus.report_audit("LDA", self.coherence_audit)
 
         print(f"Coherence Score (U_Mass): {score:.4f}")
         return score
@@ -221,6 +222,7 @@ class LDATopicModel:
         # Reset results so repeated optimization runs do not mix scores.
         self.coherence_scores = {}
         self.coherence_audits = {}
+        self.topic_count_quality = {}
 
         print(
             "Optimizing topic count in range "
@@ -249,20 +251,31 @@ class LDATopicModel:
             ))
             score, audit = evaluation_corpus.evaluate(terms)
             self.coherence_audits[num_topics] = audit
-            print(f"    Keyword audit: {audit.to_dict('records')}")
+            evaluation_corpus.report_audit(f"LDA ({num_topics} topics)", audit)
             self.coherence_scores[num_topics] = score
+            assignments = [
+                max(candidate_model.get_document_topics(bow, minimum_probability=0.0),
+                    key=lambda pair: pair[1])[0]
+                for bow in self.corpus
+            ]
+            distribution = pd.DataFrame({
+                f"topic_{topic_id}": [int(topic == topic_id) for topic in assignments]
+                for topic_id in terms
+            })
+            self.topic_count_quality[num_topics] = ModelEvaluator.topic_quality(
+                terms, distribution
+            )
 
             print(f"    {num_topics} topics: {score:.4f}")
 
-        best_topics = max(
-            self.coherence_scores,
-            key=self.coherence_scores.get
-        )
-
-        print(
-            f"Optimal topic count: {best_topics} "
-            f"(score: {self.coherence_scores[best_topics]:.4f})"
-        )
+        finite_scores = {count: score for count, score in self.coherence_scores.items()
+                         if np.isfinite(score)}
+        if finite_scores:
+            best_topics = max(finite_scores, key=finite_scores.get)
+            print(f"Highest LDA coherence: {best_topics} topics "
+                  f"({finite_scores[best_topics]:.4f}); consider all quality metrics.")
+        else:
+            print("No LDA configuration has a finite overall coherence; inspect audits.")
 
         return self.coherence_scores
 

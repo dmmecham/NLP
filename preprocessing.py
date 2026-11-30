@@ -54,6 +54,8 @@ class TextPreprocessor:
             "two",
             "get",
             "got",
+            "work",
+            "use",
         })
 
         # Retain negation because it can change the meaning of a review.
@@ -140,7 +142,7 @@ class TextPreprocessor:
 
         # Expand common negative contractions before removing apostrophes.
         contractions = {
-            "can't": "cannot",
+            "can't": "can not",
             "won't": "will not",
             "shan't": "shall not",
             "ain't": "is not",
@@ -168,6 +170,8 @@ class TextPreprocessor:
                 text
             )
 
+        text = re.sub(r"\bcannot\b", "can not", text)
+
         # Handle remaining common n't contractions.
         text = re.sub(r"n't\b", " not", text)
 
@@ -191,11 +195,17 @@ class TextPreprocessor:
         lemmatized = []
 
         for token in tokens:
-            if not token.isalpha() or len(token) <= 2:
+            if not token.isalpha():
                 continue
 
-            # Apply noun lemmatization first, then verb lemmatization.
-            # This handles common forms such as "batteries" and "charging".
+            if token in {"not", "no", "nor", "never"}:
+                lemmatized.append(token)
+                continue
+            # Remove surface stopwords before noun lemmatization (was -> wa).
+            if len(token) <= 2 or (
+                token in self.stop_words and token not in {"work", "use"}
+            ):
+                continue
             token = self.lemmatizer.lemmatize(token, pos="n")
             token = self.lemmatizer.lemmatize(token, pos="v")
 
@@ -218,11 +228,22 @@ class TextPreprocessor:
         Output is a list of normalized tokens suitable for constructing
         a Gensim dictionary and bag-of-words corpus.
         """
-        cleaned_text = self.clean_text(text)
-        tokens = self.tokenize_and_lemmatize(cleaned_text)
-        tokens = self.remove_stopwords(tokens)
-
-        return tokens
+        normalized = self._remove_html_and_urls(text)
+        result = []
+        for sentence in re.split(r"[.!?;]+", normalized):
+            tokens = self.tokenize_and_lemmatize(self.clean_text(sentence))
+            negated = False
+            for token in tokens:
+                if token in {"not", "no", "nor", "never"}:
+                    negated = True
+                elif negated:
+                    result.append(f"not_{token}")
+                    negated = False
+                elif token not in self.stop_words:
+                    result.append(token)
+            if negated:
+                result.append("not")
+        return result
 
     def preprocess_bertopic(self, text: str) -> str:
         """

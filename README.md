@@ -108,6 +108,19 @@ approximately 1.7 GB. The script scans the entire file and samples up to
 space and download time. Download errors are reported; the script never
 falls back to demo data.
 
+The script first runs the full 5, 7, 9, 11, 13, 15, 17, 19 topic-count
+sweep for both models and writes the metrics and audits to
+`results_electronics/`. It does not assume a final count. After reviewing
+coherence coverage, diversity and topic sizes, set `NLP_FINAL_TOPIC_COUNT`
+to a candidate and rerun the script to perform the full analysis (including
+the sweep). For example, in a Colab cell:
+
+```python
+import os
+os.environ["NLP_FINAL_TOPIC_COUNT"] = "9"  # Replace with your reviewed choice.
+%run real_reviews.py
+```
+
 If Kaggle requires authentication or consent, accept the dataset's terms
 on its page and configure authentication as described in the
 [KaggleHub documentation](https://github.com/Kaggle/kagglehub#authenticate).
@@ -182,7 +195,8 @@ text,rating
 
 ## Output Files
 
-- `lda_coherence_scores.csv` - Coherence scores for different topic counts
+- `coherence_comparison.csv` - Coherence, diversity, actual topic counts and size ranges for the sweep
+- `topic_count_sizes.csv` - Per-topic assigned-review counts for each sweep configuration
 - `dataset_manifest.json` - Sampling seed, validation counts and sampled content IDs
 - `lda_topic_distribution.csv` - Dominant one-hot assignments (LDA)
 - `lda_soft_topic_distribution.csv`, `lda_soft_aspect_sentiment.csv` - Supplementary LDA soft-membership results
@@ -213,9 +227,12 @@ The cap creates a rating-stratified sample, not the population rating
 distribution. `nrows` is for exploratory unsampled loads and cannot be
 combined with full-file sampling.
 
-Both models use the same unfiltered evaluation dictionary and document
-corpus, built from lightly normalized text with English stopword removal and
-unigrams/bigrams. The same top-10 displayed descriptors and Gensim U_Mass
+Both models use the same evaluation dictionary and document corpus, built
+from lightly normalized text with English stopword removal and unigrams/
+bigrams, plus LDA-normalized tokens for the same document. The latter include
+lemmatized and negated terms; this improves LDA coverage but means the
+evaluation vocabulary is not purely surface-form vocabulary. The same
+top-10 displayed descriptors and Gensim U_Mass
 procedure apply to both. Terms absent from this vocabulary, including LDA
 lemmas that do not occur verbatim and BERTopic padding/stopwords, are recorded
 in the audit; a topic with fewer than two distinct retained terms makes the
@@ -223,7 +240,18 @@ overall score unavailable. Even when all topics are eligible, compare scores
 with their coverage audits: excluding terms can change coherence. The
 before/after BERTopic comparison recomputes c-TF-IDF on the same clusters,
 first with the previous default unigram vectorizer, then with the stopword
-and bigram vectorizer; embeddings and assignments do not change.
+and bigram vectorizer; embeddings and assignments do not change. Both
+representations are still subject to the same evaluation-vocabulary filter;
+the comparison file labels the representation change separately and reports
+per-topic eligibility, exclusions and scores. An overall NaN means at least
+one topic has fewer than two distinct retained descriptors (or a non-finite
+topic score); inspect the printed diagnostics and corresponding audit CSV.
+
+LDA removes surface stopwords before lemmatization to avoid artifacts such as
+`was` becoming `wa`. Generic unnegated `work` and `use` are excluded; a
+negation attaches to the next content token within the sentence, e.g.
+`not_work` or `not_battery`, rather than treating `not` as a common topic
+word. This is a simple local heuristic, not full linguistic negation scope.
 
 Primary rating statistics assign each review to exactly one topic: the
 highest LDA probability (ties use the first topic column) or the BERTopic

@@ -30,11 +30,16 @@ from scipy.optimize import linear_sum_assignment
 class SharedCoherenceCorpus:
     """Unfiltered, phrase-aware evaluation vocabulary shared by both models."""
 
-    def __init__(self, texts):
+    def __init__(self, texts, normalized_tokens=None):
         analyzer = CountVectorizer(
             stop_words="english", ngram_range=(1, 2)
         ).build_analyzer()
         documents = [analyzer(text) for text in texts]
+        if normalized_tokens is not None:
+            if len(normalized_tokens) != len(documents):
+                raise ValueError("Evaluation texts and normalized tokens must align.")
+            documents = [document + list(tokens)
+                         for document, tokens in zip(documents, normalized_tokens)]
         self.dictionary = Dictionary(documents)
         if not self.dictionary:
             raise ValueError("The evaluation corpus has no terms.")
@@ -71,13 +76,37 @@ class SharedCoherenceCorpus:
                 dictionary=self.dictionary, coherence="u_mass",
             )
             scores = model.get_coherence_per_topic()
+            if len(scores) != len(retained_ids):
+                raise RuntimeError("U_Mass returned an unexpected number of topic scores.")
             for index, score in zip(retained_ids, scores):
                 rows[index]["coherence"] = float(score)
-        audit = pd.DataFrame(rows)
+                if not np.isfinite(score):
+                    rows[index]["exclusion_reason"] = "non-finite U_Mass score"
+                    rows[index]["included"] = False
+        audit = pd.DataFrame(rows, columns=[
+            "topic_id", "keywords", "retained_keywords", "excluded_keywords",
+            "duplicate_keywords", "retained_count", "excluded_count", "included",
+            "exclusion_reason", "coherence",
+        ])
         # A partial average must never masquerade as an all-topic score.
         score = (float(audit["coherence"].mean())
                  if len(audit) and audit["included"].all() else np.nan)
         return score, audit
+
+    @staticmethod
+    def report_audit(label, audit):
+        """Print coverage and reasons for every excluded keyword and topic."""
+        print(f"{label} U_Mass audit:")
+        if audit.empty:
+            print("  No topics supplied; overall coherence is unavailable.")
+            return
+        for _, row in audit.iterrows():
+            print(
+                f"  Topic {row['topic_id']}: retained {row['retained_count']}, "
+                f"excluded {row['excluded_count']} {row['excluded_keywords']}, "
+                f"duplicates {row['duplicate_keywords']}; "
+                f"{'included' if row['included'] else row['exclusion_reason']}"
+            )
 
 
 class ModelEvaluator:

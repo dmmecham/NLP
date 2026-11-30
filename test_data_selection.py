@@ -1,4 +1,5 @@
 import contextlib
+import os
 import runpy
 import tempfile
 import unittest
@@ -94,24 +95,37 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 self.run_pipeline(use_demo=False)
 
     def test_real_reviews_script_explicitly_requests_real_data(self):
-        results = pd.DataFrame(columns=[
-            "topic_id", "avg_rating", "negative_sentiment_score", "count_docs",
-            "keywords", "impact_score", "negative_rate_difference",
-        ])
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
-        ) as download, patch(
-            "pandas.read_csv", return_value=results
-        ), contextlib.redirect_stdout(None):
+        ) as download, patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": ""}, clear=False), \
+                contextlib.redirect_stdout(None):
+            del os.environ["NLP_FINAL_TOPIC_COUNT"]
             runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
 
         download.assert_called_once_with(
             "cynthiarempel/amazon-us-customer-reviews-dataset",
             path="amazon_reviews_us_Electronics_v1_00.tsv",
         )
-        args = pipeline_class.return_value.run_full_pipeline.call_args.kwargs
+        pipeline = pipeline_class.return_value
+        args = pipeline.load_data.call_args.kwargs
         self.assertEqual(args["filepath"], "/cache/reviews.tsv")
         self.assertIs(args["use_demo"], False)
+        self.assertEqual(args["sample_per_rating"], 1000)
+        self.assertEqual(
+            pipeline.compare_topic_counts.call_args.kwargs["topic_range"],
+            (5, 7, 9, 11, 13, 15, 17, 19),
+        )
+        pipeline.run_full_pipeline.assert_not_called()
+
+    def test_real_reviews_selected_final_count_runs_sweep(self):
+        with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
+            "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
+        ), patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": "9"}), \
+                contextlib.redirect_stdout(None):
+            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
+        args = pipeline_class.return_value.run_full_pipeline.call_args.kwargs
+        self.assertEqual(args["num_topics"], 9)
+        self.assertTrue(args["optimize_lda"])
 
     def test_download_errors_stop_real_reviews_script(self):
         with patch(

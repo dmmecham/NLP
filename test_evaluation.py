@@ -1,5 +1,6 @@
 import unittest
 import tempfile
+import math
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,6 +16,34 @@ from sentiment_analysis import AspectSentimentAnalyzer
 
 
 class ModelEvaluatorTest(unittest.TestCase):
+    def test_umass_known_frequencies_and_ineligible_topic_diagnostics(self):
+        corpus = SharedCoherenceCorpus([
+            "battery screen", "battery", "battery screen", "screen"
+        ])
+        score, audit = corpus.evaluate({0: ["battery", "screen"]})
+        self.assertAlmostEqual(score, math.log(2 / 3), places=9)
+        self.assertEqual(audit.loc[0, "retained_count"], 2)
+
+        score, audit = corpus.evaluate({
+            0: ["the", "is", "battery"],
+            1: ["battery", "screen"],
+        })
+        self.assertTrue(pd.isna(score))
+        self.assertEqual(audit.loc[0, "excluded_keywords"], ["the", "is"])
+        self.assertFalse(audit.loc[0, "included"])
+        self.assertIn("fewer than two", audit.loc[0, "exclusion_reason"])
+        self.assertTrue(audit.loc[1, "included"])
+
+    def test_common_corpus_includes_normalized_negation_for_both_models(self):
+        corpus = SharedCoherenceCorpus(
+            ["battery does not work", "battery works"],
+            [["battery", "not_work"], ["battery"]],
+        )
+        self.assertIn("not_work", corpus.dictionary.token2id)
+        score, audit = corpus.evaluate({0: ["battery", "not_work"]})
+        self.assertTrue(math.isfinite(score))
+        self.assertEqual(audit.loc[0, "excluded_count"], 0)
+
     def test_shared_coherence_and_keyword_audit(self):
         corpus = SharedCoherenceCorpus(["battery life is good", "battery life lasts", "screen is good"])
         lda = LDATopicModel()
@@ -32,6 +61,11 @@ class ModelEvaluatorTest(unittest.TestCase):
         self.assertEqual(row["retained_count"], 2)
         self.assertEqual(row["excluded_keywords"], ["missing"])
         self.assertIn("battery life", corpus.dictionary.token2id)
+        lda.model.show_topics.return_value = [(0, [("the", .5), ("battery", .3)])]
+        bert.model.get_topic.return_value = [("the", .5), ("battery", .3)]
+        self.assertTrue(pd.isna(lda.calculate_coherence(corpus)))
+        self.assertTrue(pd.isna(bert.calculate_coherence(corpus)))
+        pd.testing.assert_frame_equal(lda.coherence_audit, bert.coherence_audit)
         score, audit = corpus.evaluate({0: [("battery", 1), ("missing", 1)], 1: []})
         self.assertTrue(pd.isna(score))
         self.assertEqual(audit["included"].tolist(), [False, False])

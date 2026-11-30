@@ -103,7 +103,9 @@ class AspectSentimentPipeline:
             self.df,
             text_column="text"
         )
-        self.evaluation_corpus = SharedCoherenceCorpus(self.df["text_cleaned"].tolist())
+        self.evaluation_corpus = SharedCoherenceCorpus(
+            self.df["text_cleaned"].tolist(), self.df["tokens"].tolist()
+        )
 
         print("Sample preprocessed review:")
         idx = 0
@@ -137,16 +139,16 @@ class AspectSentimentPipeline:
         tokens = self.df["tokens"].tolist()
         texts = self.df["text_cleaned"].tolist()
 
-        valid_topic_counts = [
-            count for count in topic_range
-            if 2 <= count <= len(self.df)
-        ]
-
+        valid_topic_counts = list(topic_range)
         if not valid_topic_counts:
             raise ValueError(
                 "The topic-count range contains no valid values "
                 "for the current dataset."
             )
+        if (len(set(valid_topic_counts)) != len(valid_topic_counts)
+                or any(not isinstance(count, int) or count < 2 or count > len(self.df)
+                       for count in valid_topic_counts)):
+            raise ValueError("Topic counts must be distinct integers between 2 and the review count.")
 
         print("\n" + "=" * 80)
         print("TOPIC COUNT COMPARISON")
@@ -167,6 +169,7 @@ class AspectSentimentPipeline:
         print("\nEvaluating BERTopic topic counts...")
 
         bertopic_scores = {}
+        bertopic_quality = {}
 
         # Generate embeddings once; train() will reuse them for
         # each subsequent topic count.
@@ -186,6 +189,13 @@ class AspectSentimentPipeline:
             )
 
             bertopic_scores[count] = score
+            topics = self.bertopic_model.get_topics(top_n=10)
+            assignments = self.bertopic_model.model.topics_
+            distribution = pd.DataFrame({
+                f"topic_{topic_id}": [int(topic == topic_id) for topic in assignments]
+                for topic_id in topics
+            })
+            bertopic_quality[count] = ModelEvaluator.topic_quality(topics, distribution)
 
         # Keep only counts for which both models returned scores.
         comparison_rows = []
@@ -197,7 +207,15 @@ class AspectSentimentPipeline:
                 "bertopic_coherence": bertopic_scores.get(
                     count,
                     np.nan
-                )
+                ),
+                "lda_diversity": self.lda_model.topic_count_quality[count]["diversity"],
+                "bertopic_diversity": bertopic_quality[count]["diversity"],
+                "lda_actual_topics": len(self.lda_model.topic_count_quality[count]["topic_sizes"]),
+                "bertopic_actual_topics": len(bertopic_quality[count]["topic_sizes"]),
+                "lda_min_topic_size": min(self.lda_model.topic_count_quality[count]["topic_sizes"].values(), default=np.nan),
+                "lda_max_topic_size": max(self.lda_model.topic_count_quality[count]["topic_sizes"].values(), default=np.nan),
+                "bertopic_min_topic_size": min(bertopic_quality[count]["topic_sizes"].values(), default=np.nan),
+                "bertopic_max_topic_size": max(bertopic_quality[count]["topic_sizes"].values(), default=np.nan),
             })
 
         comparison_df = pd.DataFrame(comparison_rows)
@@ -205,6 +223,17 @@ class AspectSentimentPipeline:
         comparison_df.to_csv(
             self.output_dir / "coherence_comparison.csv",
             index=False
+        )
+        size_rows = [
+            {"model": name, "num_topics": count, "topic_id": topic_id,
+             "review_count": size}
+            for name, qualities in (("LDA", self.lda_model.topic_count_quality),
+                                    ("BERTopic", bertopic_quality))
+            for count, quality in qualities.items()
+            for topic_id, size in quality["topic_sizes"].items()
+        ]
+        pd.DataFrame(size_rows).to_csv(
+            self.output_dir / "topic_count_sizes.csv", index=False
         )
 
         self.coherence_comparison = comparison_df
@@ -225,38 +254,13 @@ class AspectSentimentPipeline:
             if score is not None and np.isfinite(score)
         }
 
-        if not valid_lda_scores:
-            raise ValueError(
-                "LDA did not produce any valid coherence scores."
-            )
-
-        if not valid_bertopic_scores:
-            raise ValueError(
-                "BERTopic did not produce any valid coherence scores. "
-                "Check the vocabulary overlap used by its coherence "
-                "calculation."
-            )
-
-        best_lda_count = max(
-            valid_lda_scores,
-            key=valid_lda_scores.get
-        )
-
-        best_bertopic_count = max(
-            valid_bertopic_scores,
-            key=valid_bertopic_scores.get
-        )
-
-        print(
-            f"\nBest LDA topic count: {best_lda_count} "
-            f"(U_Mass: {valid_lda_scores[best_lda_count]:.4f})"
-        )
-
-        print(
-            f"Best BERTopic topic count: {best_bertopic_count} "
-            f"(U_Mass: "
-            f"{valid_bertopic_scores[best_bertopic_count]:.4f})"
-        )
+        for label, scores in (("LDA", valid_lda_scores), ("BERTopic", valid_bertopic_scores)):
+            if scores:
+                best = max(scores, key=scores.get)
+                print(f"Highest {label} coherence: {best} topics ({scores[best]:.4f}); "
+                      "consider diversity and topic sizes too.")
+            else:
+                print(f"No finite {label} coherence scores; inspect the keyword audits.")
 
         return comparison_df
 
@@ -323,8 +327,11 @@ class AspectSentimentPipeline:
             texts, vectorizer_model=CountVectorizer()
         )
         before_topics = self.bertopic_model.get_topics(top_n=10)
-        before_score = self.bertopic_model.calculate_coherence(self.evaluation_corpus)
-        self.bertopic_model.coherence_audit.to_csv(
+        before_score = self.bertopic_model.calculate_coherence(
+            self.evaluation_corpus, label="BERTopic before representation filtering"
+        )
+        before_audit = self.bertopic_model.coherence_audit.copy()
+        before_audit.to_csv(
             self.output_dir / "bertopic_before_coherence_audit.csv", index=False
         )
         self.bertopic_model.model.update_topics(
@@ -332,8 +339,11 @@ class AspectSentimentPipeline:
                 stop_words="english", ngram_range=(1, 2)
             )
         )
-        self.bertopic_coherence = self.bertopic_model.calculate_coherence(self.evaluation_corpus)
-        self.bertopic_model.coherence_audit.to_csv(
+        self.bertopic_coherence = self.bertopic_model.calculate_coherence(
+            self.evaluation_corpus, label="BERTopic after representation filtering"
+        )
+        after_audit = self.bertopic_model.coherence_audit.copy()
+        after_audit.to_csv(
             self.output_dir / "bertopic_coherence_audit.csv", index=False
         )
 
@@ -341,14 +351,22 @@ class AspectSentimentPipeline:
             top_n=10
         )
         comparison = []
-        for representation, topics, score in (
-            ("before", before_topics, before_score),
-            ("after", self.bertopic_topics, self.bertopic_coherence),
+        for representation, topics, score, audit in (
+            ("before_stopword_filter_unigrams", before_topics, before_score, before_audit),
+            ("after_stopword_filter_unigrams_bigrams", self.bertopic_topics,
+             self.bertopic_coherence, after_audit),
         ):
+            by_topic = audit.set_index("topic_id")
             for topic_id, terms in topics.items():
+                topic_audit = by_topic.loc[topic_id]
                 comparison.append({"representation": representation, "topic_id": topic_id,
                                    "keywords": ", ".join(word for word, _ in terms),
-                                   "coherence": score})
+                                   "overall_coherence": score,
+                                   "topic_coherence": topic_audit["coherence"],
+                                   "retained_count": topic_audit["retained_count"],
+                                   "excluded_keywords": topic_audit["excluded_keywords"],
+                                   "topic_included": topic_audit["included"],
+                                   "exclusion_reason": topic_audit["exclusion_reason"]})
         pd.DataFrame(comparison).to_csv(
             self.output_dir / "bertopic_representation_comparison.csv", index=False
         )

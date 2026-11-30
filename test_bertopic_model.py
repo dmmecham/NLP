@@ -50,6 +50,42 @@ class IdentityReducer:
 
 
 class BERTopicModelTest(unittest.TestCase):
+    def test_topic_count_sweep_exports_quality_and_sizes(self):
+        texts = TEXTS * 3
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
+            pipeline.output_dir = Path(directory)
+            pipeline.df = pd.DataFrame({
+                "text_cleaned": texts, "tokens": [text.split() for text in texts],
+            })
+            pipeline.evaluation_corpus = SharedCoherenceCorpus(texts)
+            pipeline.lda_model = LDATopicModel()
+            pipeline.bertopic_model = BERTopicModel()
+            pipeline.bertopic_model._sentence_model = TestEmbedder()
+
+            def create_bertopic(**kwargs):
+                kwargs["embedding_model"] = TestEmbedder()
+                kwargs["umap_model"] = IdentityReducer()
+                return BERTopic(**kwargs)
+
+            def set_embeddings(input_texts):
+                pipeline.bertopic_model.embeddings = np.tile(EMBEDDINGS, (3, 1))
+                pipeline.bertopic_model.embedding_texts = input_texts
+
+            with patch("bertopic_model.BERTopic", side_effect=create_bertopic), patch.object(
+                pipeline.bertopic_model, "generate_embeddings", side_effect=set_embeddings
+            ):
+                comparison = pipeline.compare_topic_counts(topic_range=[2, 3])
+            self.assertEqual(comparison["num_topics"].tolist(), [2, 3])
+            self.assertTrue({"lda_diversity", "bertopic_diversity",
+                             "lda_min_topic_size", "bertopic_max_topic_size"}
+                            <= set(comparison.columns))
+            sizes = pd.read_csv(Path(directory) / "topic_count_sizes.csv")
+            for _, group in sizes.groupby(["model", "num_topics"]):
+                self.assertEqual(group["review_count"].sum(), len(texts))
+            self.assertTrue((Path(directory) / "lda_coherence_audit_2.csv").exists())
+            self.assertTrue((Path(directory) / "bertopic_coherence_audit_3.csv").exists())
+
     def test_pipeline_evaluation_with_real_models_and_local_embeddings(self):
         texts = TEXTS * 3
         with tempfile.TemporaryDirectory() as directory:
@@ -81,7 +117,13 @@ class BERTopicModelTest(unittest.TestCase):
                 results = pipeline.evaluate_and_compare()
             self.assertEqual(len(pd.read_csv(Path(directory) / "topic_stability.csv")), 6)
             self.assertTrue((Path(directory) / "human_worksheet_1.csv").is_file())
-            self.assertTrue((Path(directory) / "bertopic_representation_comparison.csv").is_file())
+            comparison = pd.read_csv(Path(directory) / "bertopic_representation_comparison.csv")
+            self.assertEqual(set(comparison["representation"]), {
+                "before_stopword_filter_unigrams",
+                "after_stopword_filter_unigrams_bigrams",
+            })
+            self.assertTrue({"retained_count", "excluded_keywords", "topic_included",
+                             "topic_coherence"} <= set(comparison.columns))
             for name in ("lda", "bertopic"):
                 distribution = results[name]["topic_quality"]["topic_sizes"]
                 self.assertEqual(sum(distribution.values()), len(texts))
