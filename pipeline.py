@@ -646,6 +646,18 @@ class AspectSentimentPipeline:
                 "Call the analyze_sentiment methods first."
             )
 
+        cohort_mean = ModelEvaluator.validate_rating_cohorts(
+            self.lda_sentiment["topic_distribution"],
+            self.bertopic_sentiment["topic_distribution"], self.df.index
+        )
+        rating_summaries = {}
+        for name, sentiment in (("lda", self.lda_sentiment), ("bertopic", self.bertopic_sentiment)):
+            rating_summaries[name] = ModelEvaluator.rating_summary(sentiment["aspect_sentiment"])
+            if (rating_summaries[name]["review_count"] != len(self.df)
+                    or not np.isclose(rating_summaries[name]["review_weighted_mean_rating"],
+                                      cohort_mean, rtol=0, atol=1e-10)):
+                raise ValueError(f"{name} weighted topic ratings do not match the analysis cohort.")
+
         results = {
             "lda": {
                 "aspect_sentiment": self.lda_sentiment["aspect_sentiment"],
@@ -719,6 +731,7 @@ class AspectSentimentPipeline:
 
         topic_rows = []
         representatives = []
+        negative_representatives = []
         for name, topics, sentiment, rep_dist in (
             ("lda", lda_topics, self.lda_sentiment, lda_representatives),
             ("bertopic", self.bertopic_topics, self.bertopic_sentiment,
@@ -737,9 +750,15 @@ class AspectSentimentPipeline:
             representatives.append(ModelEvaluator.build_topic_inspection_worksheet(
                 name, topics, rep_dist
             ))
+            negative_representatives.append(ModelEvaluator.build_topic_inspection_worksheet(
+                name, topics, rep_dist.loc[rep_dist["rating"].isin([1, 2])]
+            ))
         pd.DataFrame(topic_rows).to_csv(self.output_dir / "topic_summary.csv", index=False)
         pd.concat(representatives, ignore_index=True).to_csv(
             self.output_dir / "representative_reviews.csv", index=False
+        )
+        pd.concat(negative_representatives, ignore_index=True).to_csv(
+            self.output_dir / "representative_negative_reviews.csv", index=False
         )
         pd.DataFrame([
             {"comparison_mode": getattr(self, "selection", {}).get("mode", "unspecified"),
@@ -753,6 +772,11 @@ class AspectSentimentPipeline:
              "redundant_pairs": len(quality[name]["redundant_pairs"]),
              "min_topic_size": min(quality[name]["topic_sizes"].values()),
              "max_topic_size": max(quality[name]["topic_sizes"].values()),
+             **rating_summaries[name],
+             "human_evaluation_status": "awaiting_independent_assessments",
+             "cohort_sha256": hashlib.sha256(self.df[["text", "rating"]].to_json(
+                 orient="records", force_ascii=False
+             ).encode("utf-8")).hexdigest(),
              "mean_matched_jaccard": results[name]["stability"],
              "mean_assignment_ari": results[name]["assignment_ari"]}
             for name, topics in (("lda", lda_topics), ("bertopic", self.bertopic_topics))
@@ -786,8 +810,13 @@ class AspectSentimentPipeline:
         report = (
             f"Comparison configuration: {getattr(self, 'selection', {})}\n"
             f"Common analysis cohort: {getattr(self, 'analysis_cohort', 'not recorded')}\n\n"
+            "Human evaluation: awaiting independent assessments.\n\n"
             + report
         )
+        policy_path = self.output_dir / "topic_count_policy_comparison.csv"
+        if policy_path.exists():
+            report += ("\nTOPIC-COUNT POLICY SENSITIVITY (not a human aspect assessment)\n"
+                       + pd.read_csv(policy_path).to_string(index=False) + "\n")
 
         report_path = self.output_dir / "COMPARISON_REPORT.txt"
 
@@ -869,7 +898,8 @@ class AspectSentimentPipeline:
                            "keyword_eligibility": "at least two distinct in-vocabulary terms per topic",
                            "stability_seeds": [42, 43, 44],
                            "assignment_stability": "adjusted Rand index",
-                           "negative_rating_max": 2},
+                           "negative_rating_max": 2,
+                           "human_evaluation_status": "awaiting_independent_assessments"},
         }
         with (self.output_dir / "experiment_manifest.json").open("w", encoding="utf-8") as file:
             json.dump(manifest, file, indent=2)
@@ -1011,6 +1041,7 @@ class AspectSentimentPipeline:
         bertopic_num_topics: Optional[int] = None,
         selection_mode: str = "independent",
         matched_topic_count: Optional[int] = None,
+        alternative_min_topic_size: int = 2,
     ):
         """
         Run the complete pipeline end-to-end.
@@ -1060,6 +1091,16 @@ class AspectSentimentPipeline:
             # Step 3: Sweep and select, unless explicit topic counts override it.
             if optimize_lda:
                 comparison = self.compare_topic_counts()
+                ModelEvaluator.compare_topic_count_policies(
+                    comparison, mode=selection_mode, min_topic_size=alternative_min_topic_size
+                ).to_csv(self.output_dir / "topic_count_policy_comparison.csv", index=False)
+                _, threshold_rankings = ModelEvaluator.select_topic_counts(
+                    comparison, mode=selection_mode, models=(), policy="size_threshold",
+                    min_topic_size=alternative_min_topic_size
+                )
+                threshold_rankings.to_csv(
+                    self.output_dir / "topic_count_threshold_selection.csv", index=False
+                )
                 explicit_lda = lda_num_topics if lda_num_topics is not None else num_topics
                 explicit_bert = bertopic_num_topics if bertopic_num_topics is not None else num_topics
                 if selection_mode == "matched":
@@ -1114,6 +1155,12 @@ class AspectSentimentPipeline:
                                   "overrides": "model-specific overrides shared; explicit counts bypass selection",
                               }}
             if optimize_lda:
+                self.selection["alternative_policy"] = {
+                    "policy": "size_threshold", "min_topic_size": alternative_min_topic_size,
+                    "weights": {"coherence": 0.5, "descriptor_diversity": 0.5},
+                    "tie_break": "smaller requested topic count",
+                    "purpose": "sensitivity analysis only; does not change final selection",
+                }
                 details = {}
                 for model, count in (("lda", lda_topic_count), ("bertopic", bertopic_topic_count)):
                     columns = [
@@ -1214,10 +1261,32 @@ class AspectSentimentPipeline:
             self.matched_results = self.evaluate_and_compare()
             self.generate_visualizations()
             self.save_experiment_manifest()
-            pd.concat([
+            comparison = pd.concat([
                 pd.read_csv(root / "comparison_summary.csv"),
                 pd.read_csv(self.output_dir / "comparison_summary.csv"),
-            ], ignore_index=True).to_csv(root / "independent_matched_summary.csv", index=False)
+            ], ignore_index=True)
+            comparison.to_csv(root / "independent_matched_summary.csv", index=False)
+            association_frames = []
+            for directory, mode in ((root, previous["selection"]["mode"]),
+                                    (self.output_dir, "matched")):
+                for model in ("lda", "bertopic"):
+                    frame = pd.read_csv(directory / f"{model}_rating_associations.csv")
+                    frame["comparison_mode"] = mode
+                    frame["model"] = model
+                    frame["topic_count"] = (previous["selection"][model]
+                                            if directory == root else count)
+                    association_frames.append(frame)
+            associations = pd.concat(association_frames, ignore_index=True)
+            associations.to_csv(root / "independent_matched_associations.csv", index=False)
+            with (root / "COMPARISON_REPORT.txt").open("a", encoding="utf-8") as file:
+                file.write("\nPRIMARY AND MATCHED COMPARISONS\n"
+                           + comparison.to_string(index=False)
+                           + "\n\nTOPIC ASSOCIATIONS BY COMPARISON (not causal)\n"
+                           + associations[[
+                               "comparison_mode", "model", "topic_count", "topic_id", "keywords",
+                               "association_class", "negative_rate_difference", "difference_ci_lower",
+                               "difference_ci_upper", "review_count", "topic_prevalence"
+                           ]].to_string(index=False) + "\n")
         finally:
             self.output_dir = root
             for name, value in previous.items():

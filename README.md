@@ -229,11 +229,20 @@ text,rating
 - `topic_stability.csv` - Pairwise seed stability
 - `topic_count_selection.csv` - Candidate eligibility and multi-metric ranks
 - `topic_count_selection_policy.json` - Criteria, thresholds, weights, tie-breaking, overrides and selected counts
+- `topic_count_policy_comparison.csv` - Default versus threshold-based exploratory selections
+- `topic_count_threshold_selection.csv` - Threshold eligibility reasons and per-metric ranks
 - `independent_matched_summary.csv` and `matched_7/` - Side-by-side summary and full separate matched analysis
+- `independent_matched_associations.csv` - Association results from both comparison modes
 - `experiment_manifest.json` - Dataset identity, code hashes, versions, seeds and settings
 - `comparison_summary.csv`, `topic_summary.csv`, `representative_reviews.csv` - Analysis tables
+- `representative_negative_reviews.csv` - Assigned 1–2-star reviews for topic inspection
 - `human_worksheet_1.csv`, `human_worksheet_2.csv` - Independent blinded assessment sheets
 - `human_blinding_key.csv` - Model/topic lookup; keep hidden until both researchers finish
+- `human_evaluation_status.json`, `human_missing_evaluations.csv`, `human_agreement.csv`,
+  `human_type_agreement.csv` - Assessment completeness and agreement
+- `human_model_scores.csv`, `human_topic_type_distribution.csv` - Unblinded, per-researcher model summaries
+- `*_rating_associations_human.csv`, `representative_negative_reviews_human.csv`,
+  `COMPARISON_REPORT_HUMAN.txt` - Associations linked to human labels and reviews, without changing original results
 
 The experiment manifest records the commit, dirty-worktree flag and hashes of
 the analysis source files, the ordered review-sample hash, model settings,
@@ -306,6 +315,28 @@ describe this stratified sample, not population risks; intervals assume
 independent reviews and do not adjust for stratification, multiple testing,
 model fitting or confounding. Association is not causation.
 
+The report's **unweighted mean of topic ratings** averages the nonempty
+topic means equally, so it can differ between models that partition the same
+reviews differently. The review-weighted mean weights each topic mean by its
+assigned review count. The pipeline checks unique review IDs, matching ratings
+and one dominant assignment per review, and rejects a mismatch between either
+model's weighted mean and the shared-cohort mean. Both values appear in
+`comparison_summary.csv`; neither represents the population average under
+rating-balanced sampling.
+For an existing run, the same check can be applied without retraining:
+
+```python
+import pandas as pd
+from evaluation import ModelEvaluator
+from sentiment_analysis import AspectSentimentAnalyzer
+lda = pd.read_csv("results_electronics/lda_topic_distribution.csv")
+bert = pd.read_csv("results_electronics/bertopic_topic_distribution.csv")
+print("Shared-cohort mean:", ModelEvaluator.validate_rating_cohorts(lda, bert))
+for name, assignments in (("LDA", lda), ("BERTopic", bert)):
+    stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(assignments)
+    print(name, ModelEvaluator.rating_summary(stats))
+```
+
 Diversity is the fraction of unique top descriptors, counting a bigram as
 one descriptor; a separate word-diversity measure splits phrases into words.
 The denominator and topic count affect both measures, so prefer matched-count,
@@ -330,6 +361,32 @@ highest-coherence eligible candidate for each model.
 Matched mode
 averages both models' scores over candidates eligible for both. Equal metric
 weighting is a transparent heuristic, not a validated universal optimum.
+As a sensitivity analysis, the sweep also applies `size_threshold`: candidates
+must meet a minimum assigned-review count in every topic, then coherence and
+descriptor-diversity percentile ranks receive equal weight; minimum size no
+longer increases the score. The threshold is inclusive, metric ties use
+average ranks, and final ties favor the smaller topic count. Matched mode
+uses only jointly eligible candidates and averages both model scores equally.
+The default exploratory threshold is **2 reviews per topic**, not an
+evidence-based recommendation; change `alternative_min_topic_size` to a
+predeclared, substantively justified count and inspect sensitivity to it.
+This alternative does not change final training or any overrides.
+For an existing sweep, compare policies without retraining:
+
+```python
+import pandas as pd
+from evaluation import ModelEvaluator
+ModelEvaluator.compare_topic_count_policies(
+    pd.read_csv("results_electronics/coherence_comparison.csv"),
+    mode="independent", min_topic_size=50  # Illustrative, not a validated cutoff
+).to_csv("results_electronics/topic_count_policy_comparison.csv", index=False)
+```
+
+Continuous size rewards can favor broad low-count solutions, but a synthetic
+or numerical change in selection alone does not establish improved aspect
+quality. Independently assess the alternative configurations with the same
+blinded human protocol before drawing that conclusion. Five and seven topics
+are comparison settings, not universally optimal counts.
 For example, a BERTopic count of nine can outrank five despite five having
 higher coherence if its diversity and minimum-size percentile ranks compensate.
 The specific historical LDA=7/BERTopic=9 choice cannot be reconstructed
@@ -343,6 +400,9 @@ are reused within a run, not across runs. For programmatic independent plus
 matched analyses pass `matched_topic_count=7` to `run_full_pipeline`. The
 matched directory has its own full reports, associations, size distribution,
 seed pairs, worksheets and manifest; both use the same analysis cohort.
+`independent_matched_summary.csv` includes the shared-cohort hash and both
+rating averages, while `independent_matched_associations.csv` identifies the
+mode and topic count for every topic. Each run validates the cohort explicitly.
 
 ### Independent human assessment
 
@@ -352,8 +412,10 @@ keywords, assigned representative reviews and ratings to score coherence,
 interpretability and aspect relevance from 1 (poor) to 5 (excellent), and
 redundancy from 1 (distinct) to 5 (highly redundant). Enter one score per
 topic and criterion; repeated rows may be left blank or repeat the same score.
-Independently assign `topic_type` as `product_category`, `product_feature`,
-`product_defect`, `general_sentiment`, `other`, or `mixed`. Previously completed
+Independently assign one or more `topic_type` labels separated by semicolons,
+for example `product_category;product_feature`. The labels are
+`product_category`, `product_feature`, `product_defect`, `general_sentiment`,
+`other`, and the legacy `mixed`. Previously completed
 worksheets using `product_deficiency`, `generic_sentiment`, or `unrelated`
 are accepted as aliases for `product_defect`, `general_sentiment`, and `other`.
 A product
@@ -363,7 +425,7 @@ dominant assignments; KMeans representatives are tied and chosen in input
 order. A topic with no assigned reviews is retained with an empty review.
 Blinding is partial: keywords can suggest the originating model.
 
-After both researchers finish, run:
+Before opening the key, check completeness and agreement without unblinding:
 
 ```python
 from evaluation import ModelEvaluator
@@ -372,13 +434,41 @@ ModelEvaluator.save_human_evaluation(
 )
 ```
 
-This writes paired scores, disagreements and per-criterion exact agreement,
-mean absolute disagreement and unpaired counts, plus paired topic types.
-Topic-type disagreements are also saved separately.
-Resolve disagreements
-separately before opening the key. Human conclusions require completed
-independent assessments; the software does not fabricate them. Pipeline runs
-refuse to overwrite existing worksheets or the key; use a new output directory.
+This writes missing evaluations, paired scores, disagreements, exact
+agreement, mean absolute disagreement, and quadratic-weighted Cohen's kappa
+using the fixed 1–5 scale. Topic types use exact set agreement and per-label
+binary Cohen's kappa. Kappa is unavailable when there are fewer than two
+pairs or only one observed category. These agreement measures are descriptive,
+especially with few topics.
+
+Only after both worksheets are complete, explicitly unblind using the key
+from the **same run**:
+
+```python
+ModelEvaluator.save_human_evaluation(
+    "results/human_worksheet_1.csv", "results/human_worksheet_2.csv", "results",
+    key_path="results/human_blinding_key.csv"
+)
+```
+
+If both researchers have finalized their work but some items cannot be
+assessed, `allow_incomplete=True` permits unblinding; missing values remain
+explicitly missing. Do not use it while either researcher is still scoring.
+The original run outputs and statistics remain unchanged. The resulting
+human-linked association tables preserve each researcher's labels and flag
+disagreements rather than resolving them automatically; label counts can
+overlap. The key is checked against the experiment's topic keywords and
+representative reviews.
+Pre-existing runs without `representative_negative_reviews.csv` can rebuild
+that table from their saved dominant and LDA soft distributions. For separately
+completed independent and matched runs, combine their human summaries with
+`ModelEvaluator.compare_human_comparisons(independent_dir, matched_dir, output_dir)`;
+it verifies cohort hashes, preprocessing, evaluation, and model settings
+(except topic counts) before combining. Human conclusions require real
+independent assessments, not model-generated labels. The original manifest
+records the assessment status at run time; the human status JSON is the
+post-assessment record and hashes both worksheets and the key. Pipeline runs refuse to overwrite existing worksheets
+or the key; use a new output directory.
 
 ## Key Classes
 

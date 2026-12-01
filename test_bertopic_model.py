@@ -1,5 +1,8 @@
 import unittest
 import tempfile
+import shutil
+import json
+import hashlib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -12,7 +15,7 @@ from sentence_transformers import SentenceTransformer, models
 from bertopic_model import BERTopicModel
 from lda_model import LDATopicModel
 from pipeline import AspectSentimentPipeline
-from evaluation import SharedCoherenceCorpus
+from evaluation import ModelEvaluator, SharedCoherenceCorpus
 
 
 TEXTS = [
@@ -205,6 +208,66 @@ class BERTopicModelTest(unittest.TestCase):
                 self.assertTrue((Path(directory) / "matched_2" / "topic_stability.csv").is_file())
                 self.assertTrue((Path(directory) / "matched_2" / "human_worksheet_1.csv").is_file())
                 self.assertTrue((Path(directory) / "matched_2" / "lda_rating_associations.csv").is_file())
+                self.assertIn("PRIMARY AND MATCHED COMPARISONS",
+                              (Path(directory) / "COMPARISON_REPORT.txt").read_text())
+                original_associations = pd.read_csv(Path(directory) / "lda_rating_associations.csv")
+                worksheet_paths = [Path(directory) / f"human_worksheet_{i}.csv" for i in (1, 2)]
+                sheets = [pd.read_csv(path) for path in worksheet_paths]
+                for sheet in sheets:
+                    for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
+                        sheet[f"score_{criterion}"] = 4
+                    sheet["topic_type"] = "product_category;product_feature"
+                first_id, missing_id = sheets[0]["blind_id"].drop_duplicates().iloc[:2]
+                sheets[1].loc[sheets[1]["blind_id"] == first_id, "topic_type"] = "product_category"
+                sheets[1].loc[sheets[1]["blind_id"] == missing_id, "score_aspect_relevance"] = np.nan
+                for path, sheet in zip(worksheet_paths, sheets):
+                    sheet.to_csv(path, index=False)
+                ModelEvaluator.save_human_evaluation(*worksheet_paths, directory)
+                with self.assertRaisesRegex(ValueError, "complete every assessment"):
+                    ModelEvaluator.save_human_evaluation(
+                        *worksheet_paths, directory, key_path=Path(directory) / "human_blinding_key.csv"
+                    )
+                ModelEvaluator.save_human_evaluation(
+                    *worksheet_paths, directory, key_path=Path(directory) / "human_blinding_key.csv",
+                    allow_incomplete=True
+                )
+                status = json.loads((Path(directory) / "human_evaluation_status.json").read_text())
+                self.assertEqual(status["status"], "partial")
+                self.assertTrue(status["unblinded"])
+                self.assertEqual(status["worksheet_sha256"]["researcher_1"],
+                                 hashlib.sha256(worksheet_paths[0].read_bytes()).hexdigest())
+                sheets[1].loc[sheets[1]["blind_id"] == missing_id, "score_aspect_relevance"] = 4
+                sheets[1].to_csv(worksheet_paths[1], index=False)
+                ModelEvaluator.save_human_evaluation(
+                    *worksheet_paths, directory, key_path=Path(directory) / "human_blinding_key.csv"
+                )
+                enriched = pd.read_csv(Path(directory) / "lda_rating_associations_human.csv")
+                pd.testing.assert_frame_equal(
+                    enriched[original_associations.columns], original_associations, check_dtype=False
+                )
+                self.assertIn("topic_type_researcher_1", enriched)
+                negative = pd.read_csv(Path(directory) / "representative_negative_reviews_human.csv")
+                self.assertTrue(negative["rating"].dropna().isin([1, 2]).all())
+                self.assertIn("human_type_status", negative)
+                types = pd.read_csv(Path(directory) / "human_topic_type_distribution.csv")
+                self.assertEqual(set(types["model"]), {"lda", "bertopic"})
+                self.assertTrue((types.loc[types["topic_type"] == "product_category", "topic_count"]
+                                 == types.loc[types["topic_type"] == "product_category", "classified_topics"]).all())
+                self.assertTrue((Path(directory) / "COMPARISON_REPORT_HUMAN.txt").is_file())
+                with tempfile.TemporaryDirectory() as old_directory:
+                    old = Path(old_directory)
+                    for name in ("topic_summary.csv", "representative_reviews.csv", "COMPARISON_REPORT.txt",
+                                 "lda_rating_associations.csv", "bertopic_rating_associations.csv",
+                                 "lda_topic_distribution.csv", "bertopic_topic_distribution.csv",
+                                 "lda_soft_topic_distribution.csv"):
+                        shutil.copyfile(Path(directory) / name, old / name)
+                    ModelEvaluator.save_human_evaluation(
+                        *worksheet_paths, old, key_path=Path(directory) / "human_blinding_key.csv",
+                        analysis_dir=old
+                    )
+                    restored = pd.read_csv(old / "representative_negative_reviews_human.csv")
+                    self.assertTrue(restored["rating"].dropna().isin([1, 2]).all())
+                    self.assertEqual(len(restored), len(negative))
             stability = pd.read_csv(Path(directory) / "topic_stability.csv")
             self.assertEqual(len(stability), 6)
             self.assertTrue(stability["assignment_ari"].between(-1, 1).all())

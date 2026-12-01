@@ -1,6 +1,7 @@
 import unittest
 import tempfile
 import math
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -58,6 +59,39 @@ class ModelEvaluatorTest(unittest.TestCase):
         self.assertEqual(selected["bertopic"], 5)
         _, audit = ModelEvaluator.select_topic_counts(table, models=())
         self.assertTrue(audit["lda_eligibility_reason"].str.contains("empty_topic").all())
+
+    def test_threshold_policy_changes_selection_without_changing_default(self):
+        table = pd.DataFrame({
+            "num_topics": [5, 7],
+            "lda_coherence": [-.8, -.7], "lda_diversity": [.9, .9],
+            "lda_min_topic_size": [100, 30], "lda_actual_topics": [5, 7],
+            "bertopic_coherence": [-.8, -.7], "bertopic_diversity": [.9, .9],
+            "bertopic_min_topic_size": [100, 30], "bertopic_actual_topics": [5, 7],
+        })
+        self.assertEqual(ModelEvaluator.select_topic_counts(table)[0], {"lda": 5, "bertopic": 5})
+        selected, _ = ModelEvaluator.select_topic_counts(table, policy="size_threshold", min_topic_size=2)
+        self.assertEqual(selected, {"lda": 7, "bertopic": 7})
+        comparison = ModelEvaluator.compare_topic_count_policies(table, mode="matched", min_topic_size=50)
+        alternative = comparison[comparison["policy"] == "size_threshold"]
+        self.assertEqual(alternative["selected_topics"].tolist(), [5, 5])
+        self.assertTrue((alternative["human_aspect_relevance"] == "not_evaluated").all())
+        comparison = ModelEvaluator.compare_topic_count_policies(table, min_topic_size=200)
+        self.assertTrue((comparison[comparison.policy == "size_threshold"].status == "no_eligible_candidate").all())
+
+    def test_weighted_rating_comparison_and_exact_cohort_validation(self):
+        lda = pd.DataFrame({"review_id": [1, 2, 3, 4], "rating": [1, 1, 1, 5],
+                            "topic_0": [1, 1, 1, 0], "topic_1": [0, 0, 0, 1]})
+        bert = lda.assign(topic_0=[1, 0, 1, 0], topic_1=[0, 1, 0, 1])
+        self.assertEqual(ModelEvaluator.validate_rating_cohorts(lda, bert, [1, 2, 3, 4]), 2)
+        first = ModelEvaluator.rating_summary(AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(lda))
+        second = ModelEvaluator.rating_summary(AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(bert))
+        self.assertEqual(first["unweighted_topic_mean_rating"], 3)
+        self.assertEqual(second["unweighted_topic_mean_rating"], 2)
+        self.assertEqual(first["review_weighted_mean_rating"], second["review_weighted_mean_rating"])
+        mismatched = bert.copy()
+        mismatched["rating"] = [5, 1, 1, 1]
+        with self.assertRaisesRegex(ValueError, "cohorts or ratings differ"):
+            ModelEvaluator.validate_rating_cohorts(lda, mismatched)
 
     def test_umass_known_frequencies_and_ineligible_topic_diagnostics(self):
         corpus = SharedCoherenceCorpus([
@@ -236,6 +270,76 @@ class ModelEvaluatorTest(unittest.TestCase):
             self.assertEqual(summary.set_index("criterion").loc["topic_type", "exact_agreement"], .5)
             disagreement = pd.read_csv(Path(directory) / "human_topic_type_disagreements.csv")
             self.assertEqual(disagreement["blind_id"].tolist(), ["T2"])
+
+    def test_multilabel_human_agreement_and_missing_evaluations(self):
+        from sklearn.metrics import cohen_kappa_score
+        first = pd.DataFrame({"blind_id": ["T1", "T2", "T3", "T4"],
+                              "topic_type": ["product_category; product_feature", "product_deficiency",
+                                             "other", None]})
+        second = pd.DataFrame({"blind_id": ["T1", "T2", "T3", "T4"],
+                               "topic_type": ["product_feature,product_category", "product_defect",
+                                              "general_sentiment", "other"]})
+        for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
+            first[f"score_{criterion}"] = [1, 2, 4, 5]
+            second[f"score_{criterion}"] = [1, 3, 4, 5]
+        second.loc[3, "score_aspect_relevance"] = float("nan")
+        with tempfile.TemporaryDirectory() as directory:
+            p1, p2 = Path(directory) / "one.csv", Path(directory) / "two.csv"
+            first.to_csv(p1, index=False)
+            second.to_csv(p2, index=False)
+            _, summary = ModelEvaluator.save_human_evaluation(p1, p2, directory)
+            self.assertAlmostEqual(summary.set_index("criterion").loc["coherence", "quadratic_weighted_kappa"],
+                                   cohen_kappa_score([1, 2, 4, 5], [1, 3, 4, 5],
+                                                     weights="quadratic", labels=[1, 2, 3, 4, 5]))
+            self.assertEqual(summary.set_index("criterion").loc["topic_type", "exact_agreement"], 2 / 3)
+            missing = pd.read_csv(Path(directory) / "human_missing_evaluations.csv")
+            self.assertEqual(set(zip(missing.blind_id, missing.researcher, missing.criterion)),
+                             {("T4", 1, "topic_type"), ("T4", 2, "aspect_relevance")})
+            type_agreement = pd.read_csv(Path(directory) / "human_type_agreement.csv")
+            self.assertIn("cohen_kappa", type_agreement)
+
+    def test_combine_human_comparisons_requires_identical_cohorts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for mode in ("independent", "matched"):
+                target = root / mode
+                target.mkdir()
+                manifest = {"ordered_sample_sha256": "same", "review_count": 4,
+                            "selection": {"mode": mode, "lda": 5, "bertopic": 5},
+                            "preprocessing": {"setting": "same"}, "evaluation": {"top_n": 10},
+                            "models": {"lda": {"num_topics": 5, "seed": 42},
+                                       "bertopic": {"num_topics_requested": 5, "seed": 42}}}
+                (target / "experiment_manifest.json").write_text(json.dumps(manifest))
+                (target / "human_evaluation_status.json").write_text(json.dumps({"unblinded": True}))
+                (target / "COMPARISON_REPORT.txt").write_text("Original report")
+                for filename in ("human_model_scores.csv", "human_topic_type_distribution.csv"):
+                    pd.DataFrame({"model": ["lda", "bertopic"], "researcher": [1, 1]}).to_csv(
+                        target / filename, index=False
+                    )
+                for model in ("lda", "bertopic"):
+                    pd.DataFrame({"topic_id": [0], "keywords": ["battery"],
+                                  "association_class": ["uncertain"],
+                                  "negative_rate_difference": [0.1],
+                                  "difference_ci_lower": [-0.1], "difference_ci_upper": [0.3],
+                                  "topic_type_researcher_1": ["product_category"],
+                                  "topic_type_researcher_2": ["product_category"],
+                                  "human_type_status": ["agreed"]}).to_csv(
+                        target / f"{model}_rating_associations_human.csv", index=False
+                    )
+            ModelEvaluator.compare_human_comparisons(root / "independent", root / "matched", root)
+            scores = pd.read_csv(root / "independent_matched_human_scores.csv")
+            self.assertEqual(set(scores["comparison_mode"]), {"independent", "matched"})
+            matched_manifest = root / "matched" / "experiment_manifest.json"
+            manifest = json.loads(matched_manifest.read_text())
+            manifest["models"]["lda"]["seed"] = 43
+            matched_manifest.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "lda model configurations differ"):
+                ModelEvaluator.compare_human_comparisons(root / "independent", root / "matched", root)
+            manifest["models"]["lda"]["seed"] = 42
+            manifest["ordered_sample_sha256"] = "different"
+            matched_manifest.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "different review cohorts"):
+                ModelEvaluator.compare_human_comparisons(root / "independent", root / "matched", root)
 
     def test_comparison_visualization_plots_both_models(self):
         lda = pd.DataFrame({"topic_id": [0, 1], "avg_rating": [2.5, 4.0]})

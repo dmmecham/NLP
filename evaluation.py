@@ -17,6 +17,9 @@ topics and representative reviews for a human evaluator to inspect.
 
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
+import json
+import re
+import hashlib
 
 import numpy as np
 import pandas as pd
@@ -25,6 +28,13 @@ from gensim.corpora import Dictionary
 from gensim.models import CoherenceModel
 from sklearn.feature_extraction.text import CountVectorizer
 from scipy.optimize import linear_sum_assignment
+from sklearn.metrics import cohen_kappa_score
+
+HUMAN_CRITERIA = ("coherence", "interpretability", "aspect_relevance", "redundancy")
+TOPIC_TYPES = ("product_category", "product_feature", "product_defect",
+               "general_sentiment", "other", "mixed")
+LEGACY_TOPIC_TYPES = {"product_deficiency": "product_defect",
+                      "generic_sentiment": "general_sentiment", "unrelated": "other"}
 
 
 class SharedCoherenceCorpus:
@@ -113,7 +123,46 @@ class ModelEvaluator:
     """Evaluates and compares LDA and BERTopic models."""
 
     @staticmethod
-    def select_topic_counts(comparison, mode="independent", models=("lda", "bertopic")):
+    def rating_summary(sentiment):
+        """Return unweighted topic and review-weighted means for hard assignments."""
+        if sentiment.empty:
+            raise ValueError("No topic rating statistics are available.")
+        values = sentiment[["avg_rating", "count_docs"]].apply(pd.to_numeric, errors="raise")
+        if (not np.isfinite(values.to_numpy()).all()
+                or (values["count_docs"] <= 0).any()):
+            raise ValueError("Topic ratings and positive review counts must be finite.")
+        return {
+            "unweighted_topic_mean_rating": float(values["avg_rating"].mean()),
+            "review_weighted_mean_rating": float(np.average(
+                values["avg_rating"], weights=values["count_docs"])),
+            "review_count": int(values["count_docs"].sum()),
+        }
+
+    @staticmethod
+    def validate_rating_cohorts(lda_dist, bert_dist, expected_ids=None):
+        """Verify identical review identities and ratings, not merely matching averages."""
+        indexed = []
+        for frame in (lda_dist, bert_dist):
+            if frame["review_id"].duplicated().any():
+                raise ValueError("Review IDs must be unique in each model's assignments.")
+            if expected_ids is not None and set(frame["review_id"]) != set(expected_ids):
+                raise ValueError("Model assignments do not match the analysis cohort.")
+            topic_cols = [c for c in frame if c.startswith("topic_")]
+            if not topic_cols or not frame[topic_cols].isin([0, 1]).all().all() or not (
+                frame[topic_cols].sum(axis=1) == 1
+            ).all():
+                raise ValueError("Every review must have exactly one dominant topic.")
+            ratings = pd.to_numeric(frame["rating"], errors="raise")
+            if not np.isfinite(ratings).all() or not ratings.isin([1, 2, 3, 4, 5]).all():
+                raise ValueError("Ratings must be integer values from 1 to 5.")
+            indexed.append(pd.Series(ratings.to_numpy(dtype=float), index=frame["review_id"]).sort_index())
+        if not indexed[0].equals(indexed[1]):
+            raise ValueError("Model review cohorts or ratings differ.")
+        return float(indexed[0].mean())
+
+    @staticmethod
+    def select_topic_counts(comparison, mode="independent", models=("lda", "bertopic"),
+                            policy="weighted_size", min_topic_size=2):
         """Rank eligible candidates on coherence, descriptor diversity and minimum size."""
         if mode not in {"independent", "matched"}:
             raise ValueError("selection mode must be 'independent' or 'matched'.")
@@ -121,6 +170,11 @@ class ModelEvaluator:
             raise ValueError("models may contain only 'lda' and/or 'bertopic'.")
         if mode == "matched" and models and set(models) != {"lda", "bertopic"}:
             raise ValueError("Matched selection requires both models.")
+        if policy not in {"weighted_size", "size_threshold"}:
+            raise ValueError("Unknown topic-count selection policy.")
+        if isinstance(min_topic_size, bool) or not isinstance(min_topic_size, int) or min_topic_size < 1:
+            raise ValueError("min_topic_size must be a positive integer.")
+        threshold = 1 if policy == "weighted_size" else min_topic_size
         ranked = comparison.copy()
         for model in ("lda", "bertopic"):
             metrics = [f"{model}_coherence", f"{model}_diversity",
@@ -129,13 +183,14 @@ class ModelEvaluator:
             ranked[metrics] = values
             eligible = (np.isfinite(values).all(axis=1)
                         & (ranked[f"{model}_actual_topics"] == ranked["num_topics"])
-                        & (values[f"{model}_min_topic_size"] > 0))
+                        & (values[f"{model}_min_topic_size"] >= threshold))
             ranked[f"{model}_eligible"] = eligible
             ranked[f"{model}_eligibility_reason"] = [
                 "; ".join(reason for condition, reason in (
                     (not finite, "nonfinite_metric"),
                     (actual != requested, "topic_count_mismatch"),
-                    (not np.isfinite(size) or size <= 0, "empty_topic"),
+                    (not np.isfinite(size) or size < threshold,
+                     "empty_topic" if threshold == 1 else "below_min_topic_size"),
                 ) if condition) or "eligible"
                 for finite, actual, requested, size in zip(
                     np.isfinite(values).all(axis=1), ranked[f"{model}_actual_topics"],
@@ -165,7 +220,7 @@ class ModelEvaluator:
             for metric in metrics:
                 ranked.loc[eligible, f"{metric}_percentile_rank"] = ranks[metric]
             ranked.loc[eligible, f"{model}_selection_score"] = (
-                ranks.mean(axis=1)
+                ranks.mean(axis=1) if policy == "weighted_size" else ranks.iloc[:, :2].mean(axis=1)
             )
             best = ranked.loc[eligible].sort_values(
                 [f"{model}_selection_score", "num_topics"], ascending=[False, True]
@@ -182,6 +237,39 @@ class ModelEvaluator:
                 ).iloc[0]
                 selections = {"lda": int(best["num_topics"]), "bertopic": int(best["num_topics"])}
         return selections, ranked
+
+    @staticmethod
+    def compare_topic_count_policies(comparison, mode="independent", min_topic_size=2):
+        """Compare automatic selections without changing the configured final models."""
+        rows = []
+        for policy in ("weighted_size", "size_threshold"):
+            selected, ranked = ModelEvaluator.select_topic_counts(
+                comparison, mode=mode, models=(), policy=policy, min_topic_size=min_topic_size
+            )
+            for model in ("lda", "bertopic"):
+                count = selected.get(model)
+                row = ranked.loc[ranked["num_topics"] == count] if count is not None else ranked.iloc[0:0]
+                rows.append({
+                    "mode": mode, "model": model, "policy": policy,
+                    "minimum_topic_size_threshold": 1 if policy == "weighted_size" else min_topic_size,
+                    "score_metrics": "coherence;diversity;minimum_topic_size" if policy == "weighted_size"
+                                     else "coherence;diversity",
+                    "metric_weights": "equal", "tie_break": "smaller_topic_count",
+                    "selected_topics": count, "eligible_candidates": int(ranked[f"{model}_eligible"].sum()),
+                    "selection_score": (float(row.iloc[0][f"{model}_selection_score"])
+                                        if not row.empty else np.nan),
+                    **{
+                        metric: float(row.iloc[0][f"{model}_{metric}"]) if not row.empty else np.nan
+                        for metric in ("coherence", "diversity", "min_topic_size",
+                                       "coherence_percentile_rank", "diversity_percentile_rank",
+                                       "min_topic_size_percentile_rank")
+                    },
+                    "joint_score": (float(row.iloc[0]["joint_score"])
+                                    if mode == "matched" and not row.empty else np.nan),
+                    "status": "selected" if count is not None else "no_eligible_candidate",
+                    "human_aspect_relevance": "not_evaluated",
+                })
+        return pd.DataFrame(rows)
 
     @staticmethod
     def topic_quality(topics, distribution, redundancy_threshold=0.5):
@@ -248,7 +336,7 @@ class ModelEvaluator:
         worksheet = worksheet.drop(columns=["model", "topic_id", "topic_probability_or_weight"]).sort_values(
             ["blind_id", "representative_review_rank"]
         ).reset_index(drop=True)
-        for criterion in ("coherence", "interpretability", "aspect_relevance", "redundancy"):
+        for criterion in HUMAN_CRITERIA:
             worksheet[f"score_{criterion}"] = np.nan
         worksheet["topic_type"] = ""
         return worksheet, key
@@ -256,7 +344,7 @@ class ModelEvaluator:
     @staticmethod
     def summarize_human_scores(first, second):
         """Compare independent topic-level 1–5 scores; blanks remain unscored."""
-        criteria = ("coherence", "interpretability", "aspect_relevance", "redundancy")
+        criteria = HUMAN_CRITERIA
         reports = []
         for criterion in criteria:
             column = f"score_{criterion}"
@@ -280,9 +368,12 @@ class ModelEvaluator:
                                              "researcher_2", "agreement", "absolute_difference"])
 
     @staticmethod
-    def save_human_evaluation(first_path, second_path, output_dir):
-        """Save paired ratings, disagreements and agreement summaries."""
+    def save_human_evaluation(first_path, second_path, output_dir, key_path=None,
+                              analysis_dir=None, allow_incomplete=False):
+        """Summarize independent assessments; unblind only with an explicit key."""
         first, second = pd.read_csv(first_path), pd.read_csv(second_path)
+        if first["blind_id"].isna().any() or second["blind_id"].isna().any():
+            raise ValueError("Blinded topic IDs cannot be missing.")
         if set(first["blind_id"]) != set(second["blind_id"]):
             raise ValueError("The worksheets must contain the same blinded topics.")
         identity = ["keywords", "representative_review_rank", "rating", "representative_review"]
@@ -294,9 +385,44 @@ class ModelEvaluator:
             right = second[columns].sort_values(columns[:3]).reset_index(drop=True)
             if not left.equals(right):
                 raise ValueError("The worksheets contain different blinded topic or review details.")
+        criteria = HUMAN_CRITERIA
+        for frame in (first, second):
+            for column in [*(f"score_{criterion}" for criterion in criteria), "topic_type"]:
+                frame[column] = frame[column].replace(r"^\s*$", np.nan, regex=True)
         detail = ModelEvaluator.summarize_human_scores(first, second)
         total_topics = first["blind_id"].nunique()
-        criteria = ("coherence", "interpretability", "aspect_relevance", "redundancy")
+        categories = TOPIC_TYPES
+        classified = []
+        missing_rows = []
+        for researcher, frame in enumerate((first, second), 1):
+            labels = {}
+            for blind_id, value in frame[["blind_id", "topic_type"]].dropna().itertuples(index=False):
+                types = {LEGACY_TOPIC_TYPES.get(part, part) for part in
+                         (item.strip() for item in re.split(r"[;,]", str(value))) if part}
+                if not types or not types.issubset(categories):
+                    raise ValueError(f"topic_type must contain labels from {list(categories)}.")
+                canonical = ";".join(sorted(types))
+                if blind_id in labels and labels[blind_id] != canonical:
+                    raise ValueError("Conflicting topic_type labels for a topic.")
+                labels[blind_id] = canonical
+            classified.append(pd.DataFrame(
+                [{"blind_id": blind_id, "topic_type": value} for blind_id, value in labels.items()],
+                columns=["blind_id", "topic_type"]
+            ))
+            for criterion in (*criteria, "topic_type"):
+                column = f"score_{criterion}" if criterion != "topic_type" else "topic_type"
+                answered = set(frame.loc[frame[column].notna(), "blind_id"])
+                for blind_id in sorted(set(frame["blind_id"]) - answered):
+                    missing_rows.append({"blind_id": blind_id, "researcher": researcher,
+                                         "criterion": criterion})
+
+        def kappa(left, right, weights=None):
+            if len(left) < 2 or len(set(left) | set(right)) < 2:
+                return np.nan
+            return float(cohen_kappa_score(
+                left, right, weights=weights, labels=[1, 2, 3, 4, 5] if weights else None
+            ))
+
         summary = []
         for criterion in criteria:
             rows = detail[detail["criterion"] == criterion]
@@ -306,29 +432,23 @@ class ModelEvaluator:
                 "unpaired_topics": total_topics - len(rows),
                 "exact_agreement": rows["agreement"].mean() if len(rows) else np.nan,
                 "mean_absolute_difference": rows["absolute_difference"].mean() if len(rows) else np.nan,
+                "quadratic_weighted_kappa": kappa(
+                    rows["researcher_1"].tolist(), rows["researcher_2"].tolist(), "quadratic"
+                ),
             })
-        categories = {"product_category", "product_feature", "product_defect",
-                      "general_sentiment", "other", "mixed"}
-        legacy_labels = {"product_deficiency": "product_defect",
-                         "generic_sentiment": "general_sentiment",
-                         "unrelated": "other"}
-        classified = []
-        for frame in (first, second):
-            labels = frame[["blind_id", "topic_type"]].dropna().copy()
-            labels["topic_type"] = labels["topic_type"].astype(str).str.strip()
-            labels = labels[labels["topic_type"] != ""]
-            labels["topic_type"] = labels["topic_type"].replace(legacy_labels)
-            if not labels["topic_type"].isin(categories).all():
-                raise ValueError(f"topic_type must be one of {sorted(categories)}.")
-            if (labels.groupby("blind_id")["topic_type"].nunique() > 1).any():
-                raise ValueError("Conflicting topic_type labels for a topic.")
-            classified.append(labels.drop_duplicates("blind_id"))
         types = classified[0].merge(classified[1], on="blind_id", suffixes=("_1", "_2"))
         types["agreement"] = types["topic_type_1"] == types["topic_type_2"]
         summary.append({"criterion": "topic_type", "total_topics": total_topics,
                         "paired_topics": len(types), "unpaired_topics": total_topics - len(types),
                         "exact_agreement": types["agreement"].mean() if len(types) else np.nan,
-                        "mean_absolute_difference": np.nan})
+                        "mean_absolute_difference": np.nan, "quadratic_weighted_kappa": np.nan})
+        label_agreement = []
+        for label in categories:
+            left = [label in value.split(";") for value in types["topic_type_1"]]
+            right = [label in value.split(";") for value in types["topic_type_2"]]
+            label_agreement.append({"topic_type": label, "paired_topics": len(types),
+                                    "exact_agreement": np.mean(np.equal(left, right)) if left else np.nan,
+                                    "cohen_kappa": kappa(left, right)})
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
         detail.to_csv(destination / "human_score_details.csv", index=False)
@@ -340,7 +460,262 @@ class ModelEvaluator:
             destination / "human_topic_type_disagreements.csv", index=False
         )
         pd.DataFrame(summary).to_csv(destination / "human_agreement.csv", index=False)
+        pd.DataFrame(label_agreement).to_csv(destination / "human_type_agreement.csv", index=False)
+        pd.DataFrame(missing_rows, columns=["blind_id", "researcher", "criterion"]).to_csv(
+            destination / "human_missing_evaluations.csv", index=False
+        )
+        if key_path is not None and missing_rows and not allow_incomplete:
+            raise ValueError("Both researchers must complete every assessment before unblinding.")
+        status = {"status": "complete" if not missing_rows else "partial",
+                  "total_topics": total_topics, "missing_evaluations": len(missing_rows),
+                  "unblinded": key_path is not None,
+                  "worksheet_sha256": {
+                      "researcher_1": hashlib.sha256(Path(first_path).read_bytes()).hexdigest(),
+                      "researcher_2": hashlib.sha256(Path(second_path).read_bytes()).hexdigest(),
+                  },
+                  "blinding_key_sha256": (hashlib.sha256(Path(key_path).read_bytes()).hexdigest()
+                                          if key_path is not None else None)}
+        if key_path is not None:
+            ModelEvaluator._export_unblinded_human_results(
+                first, second, classified, pd.read_csv(key_path),
+                Path(analysis_dir) if analysis_dir is not None else destination, destination,
+                status,
+            )
+        with (destination / "human_evaluation_status.json").open("w", encoding="utf-8") as file:
+            json.dump(status, file, indent=2)
         return detail, pd.DataFrame(summary)
+
+    @staticmethod
+    def _export_unblinded_human_results(first, second, classified, key, analysis_dir, destination,
+                                        status):
+        """Join real assessments to the original experiment without changing its statistics."""
+        key = key[["blind_id", "model", "topic_id"]].copy()
+        key["model"] = key["model"].str.lower()
+        if (key["blind_id"].duplicated().any() or key.duplicated(["model", "topic_id"]).any()
+                or set(key["blind_id"]) != set(first["blind_id"])
+                or not key["model"].isin(["lda", "bertopic"]).all()):
+            raise ValueError("The blinding key does not uniquely match the worksheets.")
+        topics = pd.read_csv(analysis_dir / "topic_summary.csv")
+        if topics.duplicated(["model", "topic_id"]).any():
+            raise ValueError("The experiment topic summary contains duplicate topics.")
+        worksheet_topics = first[["blind_id", "keywords"]].drop_duplicates()
+        if worksheet_topics["blind_id"].duplicated().any():
+            raise ValueError("A blinded topic has conflicting keywords.")
+        verified = key.merge(worksheet_topics, on="blind_id", validate="one_to_one").merge(
+            topics[["model", "topic_id", "keywords"]], on=["model", "topic_id"],
+            how="left", suffixes=("_worksheet", "_experiment"), validate="one_to_one",
+            indicator=True
+        )
+        def words(value):
+            return [part.strip() for part in str(value).split(",") if part.strip()] if pd.notna(value) else []
+        if (not (verified["_merge"] == "both").all()
+                or any(words(a) != words(b) for a, b in zip(
+                    verified["keywords_worksheet"], verified["keywords_experiment"]))):
+            raise ValueError("The blinding key does not match the experiment topic keywords.")
+        representatives = pd.read_csv(analysis_dir / "representative_reviews.csv")
+        review_columns = ["model", "topic_id", "representative_review_rank", "rating", "representative_review"]
+        sheet_reviews = first[["blind_id", "representative_review_rank", "rating", "representative_review"]].merge(
+            key, on="blind_id", validate="many_to_one"
+        )
+        reviews = sheet_reviews.merge(
+            representatives[review_columns], on=["model", "topic_id", "representative_review_rank"],
+            how="left", suffixes=("_worksheet", "_experiment"), validate="one_to_one", indicator=True
+        )
+        if (len(reviews) != len(representatives) or not (reviews["_merge"] == "both").all()
+                or not reviews["representative_review_worksheet"].fillna("").equals(
+                    reviews["representative_review_experiment"].fillna(""))
+                or not reviews["rating_worksheet"].fillna(-1).equals(
+                    reviews["rating_experiment"].fillna(-1))):
+            raise ValueError("The blinding key does not match the experiment representative reviews.")
+
+        criteria = HUMAN_CRITERIA
+        categories = TOPIC_TYPES
+        score_rows, type_rows = [], []
+        for researcher, (frame, labels) in enumerate(zip((first, second), classified), 1):
+            labels = key.merge(labels, on="blind_id", how="left", validate="one_to_one")
+            for model in ("lda", "bertopic"):
+                model_ids = set(key.loc[key["model"] == model, "blind_id"])
+                for criterion in criteria:
+                    column = f"score_{criterion}"
+                    scores = frame.loc[frame["blind_id"].isin(model_ids), ["blind_id", column]].dropna()
+                    scores = scores.drop_duplicates("blind_id")[column].astype(float)
+                    score_rows.append({"model": model, "researcher": researcher,
+                                       "criterion": criterion, "total_topics": len(model_ids),
+                                       "scored_topics": len(scores),
+                                       "mean_score": scores.mean() if len(scores) else np.nan,
+                                       "median_score": scores.median() if len(scores) else np.nan})
+                model_labels = labels.loc[(labels["model"] == model) & labels["topic_type"].notna()]
+                for category in categories:
+                    count = sum(category in value.split(";") for value in model_labels["topic_type"])
+                    type_rows.append({"model": model, "researcher": researcher, "topic_type": category,
+                                      "total_topics": len(model_ids), "classified_topics": len(model_labels),
+                                      "topic_count": count,
+                                      "fraction_of_classified": count / len(model_labels) if len(model_labels) else np.nan})
+        scores = pd.DataFrame(score_rows)
+        distribution = pd.DataFrame(type_rows)
+        scores.to_csv(destination / "human_model_scores.csv", index=False)
+        distribution.to_csv(destination / "human_topic_type_distribution.csv", index=False)
+
+        labels = key.copy()
+        for researcher, frame in enumerate(classified, 1):
+            labels = labels.merge(frame.rename(columns={"topic_type": f"topic_type_researcher_{researcher}"}),
+                                  on="blind_id", how="left", validate="one_to_one")
+        first_type, second_type = labels["topic_type_researcher_1"], labels["topic_type_researcher_2"]
+        both = first_type.notna() & second_type.notna()
+        labels["human_type_status"] = np.where(~both, "incomplete",
+                                               np.where(first_type == second_type, "agreed", "disagreement"))
+        labels["agreed_topic_types"] = first_type.where(labels["human_type_status"] == "agreed")
+        for researcher in (1, 2):
+            column = f"topic_type_researcher_{researcher}"
+            labels[f"r{researcher}_category_label"] = labels[column].map(
+                lambda value: "product_category" in value.split(";") if pd.notna(value) else np.nan
+            )
+            labels[f"r{researcher}_feature_or_defect_label"] = labels[column].map(
+                lambda value: bool({"product_feature", "product_defect"} & set(value.split(";")))
+                if pd.notna(value) else np.nan
+            )
+        association_tables = []
+        for model in ("lda", "bertopic"):
+            associations = pd.read_csv(analysis_dir / f"{model}_rating_associations.csv")
+            enriched = associations.merge(
+                labels.loc[labels["model"] == model].drop(columns="model"),
+                on="topic_id", how="left", validate="one_to_one", indicator=True
+            )
+            if not (enriched["_merge"] == "both").all() or len(enriched) != len(labels[labels["model"] == model]):
+                raise ValueError(f"{model} associations do not match the blinding key.")
+            enriched.drop(columns="_merge").to_csv(
+                destination / f"{model}_rating_associations_human.csv", index=False
+            )
+            enriched["model"] = model
+            association_tables.append(enriched)
+
+        negative_path = analysis_dir / "representative_negative_reviews.csv"
+        if negative_path.exists():
+            negative = pd.read_csv(negative_path)
+        else:
+            negative_frames = []
+            for model in ("lda", "bertopic"):
+                hard = pd.read_csv(analysis_dir / f"{model}_topic_distribution.csv").set_index("review_id")
+                if model == "lda":
+                    soft = pd.read_csv(analysis_dir / "lda_soft_topic_distribution.csv").set_index("review_id")
+                    if not hard.index.is_unique or not soft.index.is_unique or set(hard.index) != set(soft.index):
+                        raise ValueError("LDA soft and dominant assignments use different reviews.")
+                    hard = hard.loc[soft.index]
+                    columns = [column for column in soft if column.startswith("topic_")]
+                    soft[columns] = soft[columns] * hard[columns]
+                    rep_dist = soft
+                else:
+                    rep_dist = hard
+                terms = {
+                    int(row.topic_id): [(word, 1.0) for word in words(row.keywords)]
+                    for row in topics.loc[topics["model"] == model].itertuples()
+                }
+                negative_frames.append(ModelEvaluator.build_topic_inspection_worksheet(
+                    model, terms, rep_dist.loc[rep_dist["rating"].isin([1, 2])]
+                ))
+            negative = pd.concat(negative_frames, ignore_index=True)
+        if not pd.to_numeric(negative["rating"].dropna(), errors="raise").isin([1, 2]).all():
+            raise ValueError("Representative negative reviews must have ratings of 1 or 2.")
+        negative = negative.merge(
+            labels, on=["model", "topic_id"], how="left", validate="many_to_one", indicator=True
+        )
+        if not (negative["_merge"] == "both").all():
+            raise ValueError("Negative representative reviews do not match the blinding key.")
+        negative.drop(columns="_merge").to_csv(
+            destination / "representative_negative_reviews_human.csv", index=False
+        )
+        report = (analysis_dir / "COMPARISON_REPORT.txt").read_text(encoding="utf-8")
+        report = report.replace(
+            "Human evaluation: awaiting independent assessments.",
+            f"Human evaluation: {status['status']}; {status['missing_evaluations']} missing assessments.",
+        )
+        report += ("\nHUMAN ASSESSMENTS (independent, descriptive; not automated metrics)\n"
+                   + scores.to_string(index=False)
+                   + "\n\nMULTI-LABEL TOPIC TYPES (per researcher; counts may overlap)\n"
+                   + distribution.to_string(index=False)
+                   + "\n\nTOPIC ASSOCIATIONS AND INDEPENDENT HUMAN LABELS\n"
+                   + pd.concat(association_tables)[[
+                       "model", "topic_id", "keywords", "association_class",
+                       "negative_rate_difference", "difference_ci_lower", "difference_ci_upper",
+                       "topic_type_researcher_1", "topic_type_researcher_2", "human_type_status"
+                   ]].to_string(index=False)
+                   + "\n\nSee the human-linked association and negative-review tables. "
+                     "Topic types do not establish defects or causation.\n")
+        (destination / "COMPARISON_REPORT_HUMAN.txt").write_text(report, encoding="utf-8")
+
+    @staticmethod
+    def compare_human_comparisons(independent_dir, matched_dir, output_dir):
+        """Combine separately unblinded comparisons only when their cohorts match."""
+        directories = [Path(independent_dir), Path(matched_dir)]
+        manifests = [json.loads((directory / "experiment_manifest.json").read_text(encoding="utf-8"))
+                     for directory in directories]
+        statuses = [json.loads((directory / "human_evaluation_status.json").read_text(encoding="utf-8"))
+                    for directory in directories]
+        if not all(status["unblinded"] for status in statuses):
+            raise ValueError("Both human evaluations must be explicitly unblinded before comparison.")
+        if (manifests[0]["ordered_sample_sha256"] != manifests[1]["ordered_sample_sha256"]
+                or manifests[0]["review_count"] != manifests[1]["review_count"]):
+            raise ValueError("Independent and matched analyses have different review cohorts.")
+        if manifests[0]["preprocessing"] != manifests[1]["preprocessing"]:
+            raise ValueError("Independent and matched preprocessing configurations differ.")
+        evaluations = [{key: value for key, value in manifest["evaluation"].items()
+                        if key != "human_evaluation_status"} for manifest in manifests]
+        if evaluations[0] != evaluations[1]:
+            raise ValueError("Independent and matched evaluation configurations differ.")
+        for model in ("lda", "bertopic"):
+            configurations = [{key: value for key, value in manifest["models"][model].items()
+                               if key not in {"num_topics", "num_topics_requested"}}
+                              for manifest in manifests]
+            if configurations[0] != configurations[1]:
+                raise ValueError(f"Independent and matched {model} model configurations differ.")
+        if (manifests[0]["selection"]["mode"] != "independent"
+                or manifests[1]["selection"]["mode"] != "matched"):
+            raise ValueError("Expected independent and matched analyses in that order.")
+        destination = Path(output_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        human_tables = []
+        for filename, output in (
+            ("human_model_scores.csv", "independent_matched_human_scores.csv"),
+            ("human_topic_type_distribution.csv", "independent_matched_human_types.csv"),
+        ):
+            frames = []
+            for directory, manifest in zip(directories, manifests):
+                frame = pd.read_csv(directory / filename)
+                frame["comparison_mode"] = manifest["selection"]["mode"]
+                frame["topic_count"] = frame["model"].map({
+                    "lda": manifest["selection"]["lda"], "bertopic": manifest["selection"]["bertopic"]
+                })
+                frames.append(frame)
+            combined = pd.concat(frames, ignore_index=True)
+            combined.to_csv(destination / output, index=False)
+            human_tables.append(combined)
+        association_frames = []
+        for directory, manifest in zip(directories, manifests):
+            for model in ("lda", "bertopic"):
+                frame = pd.read_csv(directory / f"{model}_rating_associations_human.csv")
+                frame["comparison_mode"] = manifest["selection"]["mode"]
+                frame["model"] = model
+                frame["topic_count"] = manifest["selection"][model]
+                association_frames.append(frame)
+        associations = pd.concat(association_frames, ignore_index=True)
+        associations.to_csv(destination / "independent_matched_human_associations.csv", index=False)
+        report = (directories[0] / "COMPARISON_REPORT.txt").read_text(encoding="utf-8")
+        report = report.replace(
+            "Human evaluation: awaiting independent assessments.",
+            "Human evaluation: results for both modes follow; see per-run status files.",
+        )
+        report += ("\nHUMAN COMPARISONS BY MODE (independent raters; descriptive)\n"
+                   + human_tables[0].to_string(index=False)
+                   + "\n\nMULTI-LABEL TOPIC TYPES BY MODE\n"
+                   + human_tables[1].to_string(index=False)
+                   + "\n\nHUMAN-LINKED ASSOCIATIONS BY MODE (not causal)\n"
+                   + associations[[
+                       "comparison_mode", "model", "topic_count", "topic_id", "keywords",
+                       "association_class", "negative_rate_difference", "difference_ci_lower",
+                       "difference_ci_upper", "topic_type_researcher_1", "topic_type_researcher_2",
+                       "human_type_status"
+                   ]].to_string(index=False) + "\n")
+        (destination / "COMPARISON_REPORT_HUMAN_COMBINED.txt").write_text(report, encoding="utf-8")
 
     @staticmethod
     def _fmt_num(value: Any, decimals: int = 4) -> str:
@@ -942,12 +1317,17 @@ class ModelEvaluator:
             if isinstance(sentiment, pd.DataFrame) and not sentiment.empty:
                 if "avg_rating" in sentiment.columns:
                     report.append(
-                        f"  Mean topic rating: "
+                        f"  Unweighted mean of topic ratings: "
                         f"{fmt(sentiment['avg_rating'].mean(), 2)}"
+                    )
+                if {"avg_rating", "count_docs"}.issubset(sentiment.columns):
+                    report.append(
+                        "  Review-weighted mean rating: "
+                        f"{fmt(ModelEvaluator.rating_summary(sentiment)['review_weighted_mean_rating'], 2)}"
                     )
                 if "negative_sentiment_score" in sentiment.columns:
                     report.append(
-                        "  Mean negative sentiment score: "
+                        "  Unweighted mean negative sentiment score: "
                         f"{fmt(sentiment['negative_sentiment_score'].mean())}"
                     )
             else:
