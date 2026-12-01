@@ -103,10 +103,11 @@ pipeline.run_full_pipeline(use_demo=True, num_topics=5)
 `real_reviews.py` automatically downloads the Electronics TSV from
 [Amazon US Customer Reviews on Kaggle](https://www.kaggle.com/datasets/cynthiarempel/amazon-us-customer-reviews-dataset)
 using KaggleHub, which caches the file for subsequent runs. The file is
-approximately 1.7 GB. The script scans the entire file and samples up to
-1,000 distinct reviews per rating with seed 42. Allow enough disk and memory
-space and download time. Download errors are reported; the script never
-falls back to demo data.
+approximately 1.7 GB. The script scans the entire file, preprocesses every
+valid distinct review, and samples up to 1,000 reviews per rating with seed
+42. Full-dataset preprocessing can take substantial time and compute, even
+for one run. Allow enough disk and memory space and download time. Download
+errors are reported; the script never falls back to demo data.
 
 The script first runs the full 5, 7, 9, 11, 13, 15, 17, 19 topic-count
 sweep for both models, selects candidates using coherence, diversity and topic
@@ -149,10 +150,17 @@ Their `run` column identifies the source run; topic IDs are not matched or
 averaged across runs. Existing repeated-run directories or tables are never
 overwritten.
 
-Each repetition uses the existing fixed sampling and model seeds, so it
-checks repeatability of the same configuration, not stability across
-independent seeds. Every run rescans the source data and retrains the models;
-allow proportionally more time and compute.
+Each run uses a different, reproducible sampling seed: 42, 43, 44, and so on.
+The source is scanned once, and both text representations are generated once
+per valid distinct review before the seeded samples are selected. Sampling
+is stratified over the full dataset, and different samples can overlap or
+coincide when a rating has too few reviews. Each run records its seed and
+sampled IDs in its dataset manifest; both models within that run use the
+same sample and analysis cohort. Per-run dictionaries, evaluation corpora,
+models and embeddings are rebuilt for that sample. Model seeds stay fixed, so
+these repetitions measure sensitivity to the sampled reviews, not independent
+model-seed stability. Allow proportionally more time and compute for the
+modeling runs.
 
 If Kaggle requires authentication or consent, accept the dataset's terms
 on its page and configure authentication as described in the

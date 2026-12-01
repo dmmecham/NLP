@@ -4,8 +4,10 @@ Main pipeline orchestrator.
 Runs complete end-to-end analysis with both LDA and BERTopic.
 """
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, FrozenSet, Optional, Tuple
 from pathlib import Path
+from copy import deepcopy
+from dataclasses import dataclass
 import json
 import hashlib
 import platform
@@ -25,6 +27,16 @@ from data_loader import AmazonReviewsDataLoader
 from evaluation import ModelEvaluator, SharedCoherenceCorpus
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.metrics import adjusted_rand_score
+
+
+@dataclass(frozen=True)
+class PreparedReviews:
+    """A sampled set of reviews preprocessed during the shared file scan."""
+
+    dataframe: pd.DataFrame
+    dataset_manifest: dict
+    stop_words: FrozenSet[str]
+    input_configuration: Tuple[Optional[str], bool, Optional[int], Optional[int]]
 
 
 class AspectSentimentPipeline:
@@ -119,6 +131,10 @@ class AspectSentimentPipeline:
             self.df,
             text_column="text"
         )
+        return self._prepare_analysis_cohort()
+
+    def _prepare_analysis_cohort(self) -> pd.DataFrame:
+        """Build the common evaluation cohort from already normalized reviews."""
         self.lda_model.create_dictionary_and_corpus(self.df["tokens"].tolist())
         included = np.array([bool(bow) for bow in self.lda_model.corpus])
         cohort = pd.DataFrame({
@@ -164,6 +180,40 @@ class AspectSentimentPipeline:
         )
 
         return self.df
+
+    def prepare_sampled_reviews(self, filepath, sample_per_rating, random_states, chunksize=50000):
+        """Preprocess the complete valid dataset once and prepare seeded samples."""
+        samples = AmazonReviewsDataLoader.sample_complete_file_many(
+            filepath, samples_per_rating=sample_per_rating,
+            random_states=random_states, preprocessor=self.preprocessor, chunksize=chunksize,
+        )
+        configuration = (str(Path(filepath).resolve()), False, None, sample_per_rating)
+        return [
+            PreparedReviews(
+                dataframe=frame, dataset_manifest=manifest,
+                stop_words=frozenset(self.preprocessor.stop_words),
+                input_configuration=configuration,
+            )
+            for frame, manifest in samples
+        ]
+
+    def _restore_prepared_reviews(self, prepared: PreparedReviews, input_configuration):
+        if prepared.input_configuration != input_configuration:
+            raise ValueError("Prepared reviews do not match the requested dataset selection.")
+        if prepared.stop_words != frozenset(self.preprocessor.stop_words):
+            raise ValueError("Prepared reviews do not match the LDA stopword configuration.")
+        self.df = prepared.dataframe.copy(deep=True)
+        self.df["tokens"] = self.df["tokens"].map(list)
+        manifest = deepcopy(prepared.dataset_manifest)
+        self.dataset_selection = {"type": "rating_stratified", **manifest}
+        self.lda_model.model = None
+        self.bertopic_model.model = None
+        self.bertopic_model.embeddings = None
+        self.bertopic_model.embedding_texts = None
+        with (self.output_dir / "dataset_manifest.json").open("w", encoding="utf-8") as file:
+            json.dump(manifest, file, indent=2)
+        print(f"Using preprocessed sample with seed {manifest['seed']}.")
+        self._prepare_analysis_cohort()
 
     def compare_topic_counts(
         self,
@@ -1046,6 +1096,7 @@ class AspectSentimentPipeline:
         selection_mode: str = "independent",
         matched_topic_count: Optional[int] = None,
         alternative_min_topic_size: int = 2,
+        prepared_data: Optional[PreparedReviews] = None,
     ):
         """
         Run the complete pipeline end-to-end.
@@ -1056,9 +1107,14 @@ class AspectSentimentPipeline:
         With optimize_lda, use multi-metric selection unless explicitly overridden.
         num_topics overrides both models; model-specific overrides take precedence.
         matched_topic_count optionally adds a separate matched-count analysis.
+        prepared_data uses a sample preprocessed during a shared source scan.
         """
         if use_demo is None:
             use_demo = not bool(filepath)
+        input_configuration = (
+            str(Path(filepath).resolve()) if filepath else None,
+            use_demo, nrows, sample_per_rating,
+        )
 
         existing_human_files = [
             self.output_dir / f"human_worksheet_{i}.csv" for i in (1, 2)
@@ -1078,17 +1134,16 @@ class AspectSentimentPipeline:
                 raise FileExistsError("Matched human evaluation files already exist; use a new output directory.")
 
         try:
-            # Step 1: Load data.
-            self.load_data(
-                filepath=filepath,
-                use_demo=use_demo,
-                nrows=nrows,
-                sample_per_rating=sample_per_rating
-            )
-
-            # Step 2: Preprocess data.
-            self.preprocess_data()
-
+            if prepared_data is None:
+                self.load_data(
+                    filepath=filepath,
+                    use_demo=use_demo,
+                    nrows=nrows,
+                    sample_per_rating=sample_per_rating
+                )
+                self.preprocess_data()
+            else:
+                self._restore_prepared_reviews(prepared_data, input_configuration)
             if selection_mode not in {"independent", "matched"}:
                 raise ValueError("selection_mode must be 'independent' or 'matched'.")
 

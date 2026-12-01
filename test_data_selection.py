@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 import runpy
@@ -15,6 +16,110 @@ from lda_model import LDATopicModel
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    def test_seeded_samples_preprocess_each_valid_review_once(self):
+        terms = ["battery screen", "battery charger", "screen charger", "screen display"]
+        rows = [{"text": f"{terms[i % 4]} item{i}", "rating": i % 5 + 1}
+                for i in range(60)]
+        reviews = pd.DataFrame(rows + [rows[0], {"text": None, "rating": 1},
+                                       {"text": "invalid", "rating": 9}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "reviews.csv"
+            reviews.to_csv(path, index=False)
+            first = AspectSentimentPipeline(output_dir=str(root / "first"))
+            second = AspectSentimentPipeline(output_dir=str(root / "second"))
+            kwargs = {"filepath": str(path), "use_demo": False,
+                      "sample_per_rating": 3, "num_topics": 2}
+            mocked_steps = dict.fromkeys((
+                "train_lda", "train_bertopic", "analyze_sentiment_lda",
+                "analyze_sentiment_bertopic", "evaluate_and_compare",
+                "generate_visualizations", "save_experiment_manifest",
+            ), DEFAULT)
+            processed = []
+            normalize = first.preprocessor.process_reviews_df
+
+            def record_normalization(frame, **options):
+                processed.extend(frame["text"].tolist())
+                return normalize(frame, **options)
+
+            with patch.object(
+                AmazonReviewsDataLoader, "sample_complete_file_many",
+                wraps=AmazonReviewsDataLoader.sample_complete_file_many,
+            ) as load, patch.object(
+                first.preprocessor, "process_reviews_df",
+                side_effect=record_normalization,
+            ), patch.object(
+                second.preprocessor, "process_reviews_df",
+                side_effect=AssertionError("normalized twice"),
+            ), patch.object(
+                first.lda_model, "create_dictionary_and_corpus",
+                wraps=first.lda_model.create_dictionary_and_corpus,
+            ) as first_dictionary, patch.object(
+                second.lda_model, "create_dictionary_and_corpus",
+                wraps=second.lda_model.create_dictionary_and_corpus,
+            ) as second_dictionary, patch.multiple(first, **mocked_steps), patch.multiple(second, **mocked_steps), \
+                    contextlib.redirect_stdout(None):
+                prepared = first.prepare_sampled_reviews(str(path), 3, (42, 43), chunksize=7)
+                first.run_full_pipeline(**kwargs, prepared_data=prepared[0])
+                second.run_full_pipeline(**kwargs, prepared_data=prepared[1])
+                self.assertEqual(load.call_count, 1)
+                first_dictionary.assert_called_once()
+                second_dictionary.assert_called_once()
+
+            self.assertCountEqual(processed, [row["text"] for row in rows])
+            self.assertEqual(len(processed), len(set(processed)))
+            manifests = [json.loads((root / name / "dataset_manifest.json").read_text())
+                         for name in ("first", "second")]
+            self.assertEqual([manifest["seed"] for manifest in manifests], [42, 43])
+            self.assertNotEqual(set(manifests[0]["review_ids"]), set(manifests[1]["review_ids"]))
+            for index, manifest in enumerate(manifests):
+                self.assertEqual(manifest["counts"]["valid_unique"], 60)
+                self.assertEqual(manifest["counts"]["final"], 15)
+                expected_ids = []
+                seed = 42 + index
+                for rating in range(1, 6):
+                    ids = [
+                        hashlib.sha256(f"{rating}\0{row['text']}".encode()).hexdigest()
+                        for row in rows if row["rating"] == rating
+                    ]
+                    ids.sort(key=lambda review_id: hashlib.sha256(
+                        f"{seed}\0{review_id}".encode("ascii")
+                    ).hexdigest())
+                    expected_ids.extend(ids[:3])
+                expected_ids.sort(key=lambda review_id: hashlib.sha256(
+                    f"{seed}\0{review_id}".encode("ascii")
+                ).hexdigest())
+                self.assertEqual(manifest["review_ids"], expected_ids)
+                sample, expected = AmazonReviewsDataLoader.sample_complete_file(
+                    path, samples_per_rating=3, random_state=42 + index, chunksize=7
+                )
+                expected["preprocessing_scope"] = "all_valid_unique_reviews_before_sampling"
+                self.assertEqual(manifest, expected)
+                pd.testing.assert_frame_equal(
+                    prepared[index].dataframe, first.preprocessor.process_reviews_df(sample)
+                )
+                self.assertEqual(prepared[index].dataframe["rating"].value_counts().to_dict(),
+                                 {1: 3, 2: 3, 3: 3, 4: 3, 5: 3})
+                audit = pd.read_csv(root / ("first" if index == 0 else "second") / "analysis_cohort.csv")
+                self.assertEqual(audit["sample_review_hash"].tolist(), manifest["review_ids"])
+            reviews.iloc[::-1].to_csv(path, index=False)
+            with contextlib.redirect_stdout(None):
+                repeated = first.prepare_sampled_reviews(str(path), 3, (42, 43), chunksize=11)
+            for index in range(2):
+                self.assertEqual(repeated[index].dataset_manifest, manifests[index])
+                pd.testing.assert_frame_equal(repeated[index].dataframe, prepared[index].dataframe)
+            second.df.iloc[0]["tokens"].append("changed")
+            self.assertNotIn("changed", prepared[1].dataframe.iloc[0]["tokens"])
+
+            third = AspectSentimentPipeline(output_dir=str(root / "third"))
+            with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
+                with self.assertRaisesRegex(ValueError, "dataset selection"):
+                    third.run_full_pipeline(**{**kwargs, "sample_per_rating": 10},
+                                            prepared_data=prepared[0])
+                third.preprocessor.stop_words.add("changed")
+                with self.assertRaisesRegex(ValueError, "stopword configuration"):
+                    third.run_full_pipeline(**kwargs, prepared_data=prepared[0])
+
     def test_empty_lda_bags_excluded_from_both_models_cohort(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
@@ -97,6 +202,12 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 "invalid_rating": 1, "duplicates": 1, "valid_unique": 4,
                 "final": 3,
             })
+            full_samples = AmazonReviewsDataLoader.sample_complete_file_many(
+                path, samples_per_rating=10, random_states=(42, 43), chunksize=2
+            )
+            self.assertEqual(set(full_samples[0][1]["review_ids"]),
+                             set(full_samples[1][1]["review_ids"]))
+            self.assertEqual([item[1]["seed"] for item in full_samples], [42, 43])
 
     def run_pipeline(self, **kwargs):
         pipeline = AspectSentimentPipeline.__new__(AspectSentimentPipeline)
@@ -162,6 +273,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
         ) as download, patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": ""}, clear=False), \
                 patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
             del os.environ["NLP_FINAL_TOPIC_COUNT"]
+            pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
             runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
 
         download.assert_called_once_with(
@@ -170,6 +282,9 @@ class PipelineDataSelectionTest(unittest.TestCase):
         )
         pipeline = pipeline_class.return_value
         pipeline_class.assert_called_once_with(output_dir="results_electronics")
+        pipeline.prepare_sampled_reviews.assert_called_once_with(
+            "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(42, 43)
+        )
         args = pipeline.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["filepath"], "/cache/reviews.tsv")
         self.assertIs(args["use_demo"], False)
@@ -184,6 +299,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
         ), patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": "9"}), \
                 patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
+            pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
             runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
         args = pipeline_class.return_value.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["num_topics"], 9)
@@ -194,6 +310,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv"), \
                 patch("sys.argv", ["real_reviews.py", "--runs", "1"]), \
                 contextlib.redirect_stdout(None):
+            pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
             runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
         pipeline_class.assert_called_once_with(output_dir="results_electronics")
         pipeline_class.return_value.run_full_pipeline.assert_called_once()
@@ -223,13 +340,17 @@ class PipelineDataSelectionTest(unittest.TestCase):
         for mode in ("independent", "matched"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 calls = []
+                run_options = []
+                prepared = [object(), object(), object()]
 
                 def create_pipeline(output_dir):
                     target = Path(output_dir)
                     calls.append(target)
                     instance = Mock()
+                    instance.prepare_sampled_reviews.return_value = prepared
 
                     def run_full_pipeline(**kwargs):
+                        run_options.append(kwargs)
                         target.mkdir(parents=True)
                         rows = pd.DataFrame([
                             {"model": model, "comparison_mode": mode, "topic_count": 5,
@@ -264,20 +385,22 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     os.environ, {"NLP_TOPIC_SELECTION_MODE": mode}, clear=True
                 ), patch("pipeline.AspectSentimentPipeline", side_effect=create_pipeline), \
                         patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv") as download, \
-                        patch("sys.argv", ["real_reviews.py", "--runs", "2"]), \
+                        patch("sys.argv", ["real_reviews.py", "--runs", "3"]), \
                         contextlib.redirect_stdout(None):
                     runpy.run_path(script, run_name="__main__")
                     root = Path("results_electronics")
                     summary = pd.read_csv(root / "repeated_comparison_summary.csv")
                     sweep = pd.read_csv(root / "repeated_topic_count_metrics.csv")
                     associations = pd.read_csv(root / "repeated_topic_associations.csv")
-                    self.assertEqual(set(summary["run"]), {1, 2})
-                    self.assertEqual(len(summary), 8 if mode == "independent" else 4)
-                    self.assertEqual(sweep["run"].tolist(), [1, 1, 2, 2])
-                    self.assertEqual(set(associations["run"]), {1, 2})
+                    self.assertEqual(set(summary["run"]), {1, 2, 3})
+                    self.assertEqual(len(summary), 12 if mode == "independent" else 6)
+                    self.assertEqual(sweep["run"].tolist(), [1, 1, 2, 2, 3, 3])
+                    self.assertEqual(set(associations["run"]), {1, 2, 3})
                     self.assertEqual(set(associations["comparison_mode"]),
                                      {"independent", "matched"} if mode == "independent" else {"matched"})
-                    self.assertEqual(calls, [root / "run_001", root / "run_002"])
+                    self.assertEqual(calls, [root / "run_001", root / "run_002", root / "run_003"])
+                    for index, options in enumerate(run_options):
+                        self.assertIs(options["prepared_data"], prepared[index])
                     download.assert_called_once()
 
     def test_repeated_runs_do_not_overwrite_existing_outputs(self):
@@ -301,6 +424,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
                 patch("sys.argv", ["real_reviews.py", "--runs", "2"]), \
                 contextlib.redirect_stdout(None):
+            pipeline_class.return_value.prepare_sampled_reviews.return_value = [object(), object()]
             pipeline_class.return_value.run_full_pipeline.side_effect = [None, RuntimeError("run failed")]
             with self.assertRaisesRegex(RuntimeError, "run failed"):
                 runpy.run_path(script, run_name="__main__")

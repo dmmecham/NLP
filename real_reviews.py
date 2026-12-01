@@ -112,16 +112,23 @@ def main(argv=None):
     )
     print(f"Review data: {reviews_path}")
 
+    pipeline = AspectSentimentPipeline(output_dir=str(run_dirs[0]))
+    print("Preprocessing all valid unique reviews and preparing seeded samples...")
+    samples = pipeline.prepare_sampled_reviews(
+        reviews_path, sample_per_rating=1000, random_states=range(42, 42 + args.runs),
+    )
     for run_number, directory in enumerate(run_dirs, start=1):
         if args.runs > 1:
             print(f"\nRunning experiment {run_number} of {args.runs}...")
-        pipeline = AspectSentimentPipeline(output_dir=str(directory))
-        pipeline.run_full_pipeline(
+        if run_number > 1:
+            pipeline = AspectSentimentPipeline(output_dir=str(directory))
+        options = dict(
             filepath=reviews_path, use_demo=False, num_topics=shared,
             lda_num_topics=lda_count, bertopic_num_topics=bertopic_count,
             selection_mode=mode, sample_per_rating=1000, optimize_lda=True,
-            matched_topic_count=matched_count,
+            matched_topic_count=matched_count, prepared_data=samples[run_number - 1],
         )
+        pipeline.run_full_pipeline(**options)
     if args.runs > 1:
         export_repeated_results(output_dir, run_dirs, matched_count)
 

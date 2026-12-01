@@ -43,24 +43,42 @@ class AmazonReviewsDataLoader:
     def sample_complete_file(cls, filepath, samples_per_rating=1000,
                              random_state=42, chunksize=50000):
         """Validate and hash-sample the complete file independently of row order."""
+        return cls.sample_complete_file_many(
+            filepath, samples_per_rating=samples_per_rating,
+            random_states=(random_state,), chunksize=chunksize,
+        )[0]
+
+    @classmethod
+    def sample_complete_file_many(cls, filepath, samples_per_rating=1000,
+                                  random_states=(42,), chunksize=50000,
+                                  preprocessor=None):
+        """Validate once and produce order-independent samples for multiple seeds.
+
+        If supplied, the preprocessor processes each valid unique review once
+        before sampling. Samples retain both resulting text representations.
+        """
         if samples_per_rating < 1:
             raise ValueError("samples_per_rating must be at least 1.")
+        random_states = tuple(random_states)
+        if not random_states or len(set(random_states)) != len(random_states):
+            raise ValueError("random_states must contain distinct seeds.")
         path = Path(filepath)
         if not path.is_file():
             raise FileNotFoundError(f"Review data file not found: {path}")
         options = {}
         if path.suffix.lower() == ".tsv":
             options.update(sep="\t", quoting=csv.QUOTE_NONE)
-        header = pd.read_csv(path, nrows=0, **options)
-        text_col = cls._find_column(header, cls.TEXT_COLUMN_ALIASES, "review text")
-        rating_col = cls._find_column(header, cls.RATING_COLUMN_ALIASES, "star rating")
+        aliases = set(cls.TEXT_COLUMN_ALIASES + cls.RATING_COLUMN_ALIASES)
         counts = dict(raw=0, missing_text=0, empty_text=0,
                       invalid_rating=0, duplicates=0, valid_unique=0)
         seen = set()
-        candidates = []
-        for chunk in pd.read_csv(path, usecols=[text_col, rating_col],
+        candidates = [[] for _ in random_states]
+        for chunk in pd.read_csv(path, usecols=lambda name: name.strip().lower() in aliases,
                                  chunksize=chunksize, **options):
+            text_col = cls._find_column(chunk, cls.TEXT_COLUMN_ALIASES, "review text")
+            rating_col = cls._find_column(chunk, cls.RATING_COLUMN_ALIASES, "star rating")
             counts["raw"] += len(chunk)
+            valid = []
             for text, rating in zip(chunk[text_col], chunk[rating_col]):
                 if pd.isna(text):
                     counts["missing_text"] += 1
@@ -82,35 +100,46 @@ class AmazonReviewsDataLoader:
                     continue
                 seen.add(review_id)
                 counts["valid_unique"] += 1
-                priority = hashlib.sha256(
-                    f"{random_state}\0{review_id}".encode("ascii")
-                ).hexdigest()
-                candidates.append((priority, review_id, text, rating))
-            # Keep only the best candidates per rating after each chunk.
-            candidates.sort()
-            per_rating = {rating: 0 for rating in range(1, 6)}
-            kept = []
-            for item in candidates:
-                rating = item[3]
-                if per_rating[rating] < samples_per_rating:
-                    kept.append(item)
-                    per_rating[rating] += 1
-            candidates = kept
-        if not candidates:
+                valid.append((review_id, text, rating))
+            if not valid:
+                continue
+            frame = pd.DataFrame(valid, columns=["review_id", "text", "rating"])
+            if preprocessor is not None:
+                frame = preprocessor.process_reviews_df(frame, text_column="text")
+                print(f"Preprocessed {counts['valid_unique']} valid unique reviews.", flush=True)
+            records = frame.to_dict("records")
+            for index, random_state in enumerate(random_states):
+                for record in records:
+                    priority = hashlib.sha256(
+                        f"{random_state}\0{record['review_id']}".encode("ascii")
+                    ).hexdigest()
+                    candidates[index].append((priority, record["review_id"], record))
+                candidates[index].sort(key=lambda item: (item[0], item[1]))
+                per_rating = {rating: 0 for rating in range(1, 6)}
+                kept = []
+                for item in candidates[index]:
+                    rating = item[2]["rating"]
+                    if per_rating[rating] < samples_per_rating:
+                        kept.append(item)
+                        per_rating[rating] += 1
+                candidates[index] = kept
+        if not seen:
             raise ValueError("No valid reviews remain after cleaning.")
-        result = pd.DataFrame(
-            [(text, rating) for _, _, text, rating in candidates],
-            columns=["text", "rating"],
-        )
-        counts["final"] = len(result)
-        manifest = {
-            "source": str(path.resolve()), "seed": random_state,
-            "samples_per_rating": samples_per_rating,
-            "id_definition": "sha256 of integer rating, NUL, stripped text (UTF-8)",
-            "selection": "lowest sha256(seed, NUL, review_id) per rating",
-            "counts": counts, "review_ids": [item[1] for item in candidates],
-        }
-        return result, manifest
+        samples = []
+        for random_state, selected in zip(random_states, candidates):
+            result = pd.DataFrame([item[2] for item in selected]).drop(columns="review_id")
+            manifest = {
+                "source": str(path.resolve()), "seed": random_state,
+                "samples_per_rating": samples_per_rating,
+                "id_definition": "sha256 of integer rating, NUL, stripped text (UTF-8)",
+                "selection": "lowest sha256(seed, NUL, review_id) per rating",
+                "counts": {**counts, "final": len(result)},
+                "review_ids": [item[1] for item in selected],
+            }
+            if preprocessor is not None:
+                manifest["preprocessing_scope"] = "all_valid_unique_reviews_before_sampling"
+            samples.append((result, manifest))
+        return samples
 
     @staticmethod
     def _normalized_column_lookup(df: pd.DataFrame) -> dict:
