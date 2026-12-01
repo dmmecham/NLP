@@ -15,6 +15,7 @@ from itertools import combinations
 
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
 
 from preprocessing import TextPreprocessor
 from lda_model import LDATopicModel
@@ -1002,6 +1003,7 @@ class AspectSentimentPipeline:
             dpi=150,
             bbox_inches="tight"
         )
+        plt.close(fig)
 
         print("Saved comparison visualization")
 
@@ -1015,6 +1017,7 @@ class AspectSentimentPipeline:
             dpi=150,
             bbox_inches="tight"
         )
+        plt.close(fig_lda)
 
         fig_bert = AspectSentimentAnalyzer.visualize_negative_drivers(
             self.bertopic_sentiment["negative_drivers"],
@@ -1026,6 +1029,7 @@ class AspectSentimentPipeline:
             dpi=150,
             bbox_inches="tight"
         )
+        plt.close(fig_bert)
 
         print("Saved negative-rating association visualizations")
 

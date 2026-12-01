@@ -5,7 +5,7 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pandas as pd
 
@@ -160,15 +160,16 @@ class PipelineDataSelectionTest(unittest.TestCase):
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
         ) as download, patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": ""}, clear=False), \
-                contextlib.redirect_stdout(None):
+                patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
             del os.environ["NLP_FINAL_TOPIC_COUNT"]
-            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
+            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
 
         download.assert_called_once_with(
             "cynthiarempel/amazon-us-customer-reviews-dataset",
             path="amazon_reviews_us_Electronics_v1_00.tsv",
         )
         pipeline = pipeline_class.return_value
+        pipeline_class.assert_called_once_with(output_dir="results_electronics")
         args = pipeline.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["filepath"], "/cache/reviews.tsv")
         self.assertIs(args["use_demo"], False)
@@ -182,20 +183,128 @@ class PipelineDataSelectionTest(unittest.TestCase):
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
         ), patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": "9"}), \
-                contextlib.redirect_stdout(None):
-            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
+                patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
+            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
         args = pipeline_class.return_value.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["num_topics"], 9)
         self.assertTrue(args["optimize_lda"])
+
+    def test_explicit_one_run_keeps_original_output_layout(self):
+        with patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
+                patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv"), \
+                patch("sys.argv", ["real_reviews.py", "--runs", "1"]), \
+                contextlib.redirect_stdout(None):
+            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
+        pipeline_class.assert_called_once_with(output_dir="results_electronics")
+        pipeline_class.return_value.run_full_pipeline.assert_called_once()
 
     def test_download_errors_stop_real_reviews_script(self):
         with patch(
             "kagglehub.dataset_download", side_effect=RuntimeError("download failed")
         ), patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
-                contextlib.redirect_stdout(None):
+                patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
             with self.assertRaisesRegex(RuntimeError, "download failed"):
-                runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
+                runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
         pipeline_class.assert_not_called()
+
+    def test_real_reviews_rejects_invalid_run_counts_before_download(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        for value in ("0", "-1", "1.5", "invalid"):
+            with self.subTest(value=value), patch("kagglehub.dataset_download") as download, \
+                    patch("sys.argv", ["real_reviews.py", "--runs", value]), \
+                    contextlib.redirect_stderr(None):
+                with self.assertRaises(SystemExit) as error:
+                    runpy.run_path(script, run_name="__main__")
+                self.assertEqual(error.exception.code, 2)
+                download.assert_not_called()
+
+    def test_real_reviews_repeated_runs_export_separate_and_combined_tables(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        for mode in ("independent", "matched"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                calls = []
+
+                def create_pipeline(output_dir):
+                    target = Path(output_dir)
+                    calls.append(target)
+                    instance = Mock()
+
+                    def run_full_pipeline(**kwargs):
+                        target.mkdir(parents=True)
+                        rows = pd.DataFrame([
+                            {"model": model, "comparison_mode": mode, "topic_count": 5,
+                             "coherence": -len(calls)}
+                            for model in ("lda", "bertopic")
+                        ])
+                        rows.to_csv(target / "comparison_summary.csv", index=False)
+                        pd.DataFrame({"num_topics": [5, 7], "lda_coherence": [-1, -2]}).to_csv(
+                            target / "coherence_comparison.csv", index=False
+                        )
+                        if kwargs["matched_topic_count"] is not None:
+                            matched = rows.assign(comparison_mode="matched", topic_count=7)
+                            pd.concat([rows, matched]).to_csv(
+                                target / "independent_matched_summary.csv", index=False
+                            )
+                            pd.DataFrame({"topic_id": [0, 0, 0, 0],
+                                          "model": ["lda", "bertopic", "lda", "bertopic"],
+                                          "comparison_mode": [mode, mode, "matched", "matched"],
+                                          "topic_count": [5, 5, 7, 7]}).to_csv(
+                                target / "independent_matched_associations.csv", index=False
+                            )
+                        else:
+                            for model in ("lda", "bertopic"):
+                                pd.DataFrame({"topic_id": [0], "negative_rate_difference": [.1]}).to_csv(
+                                    target / f"{model}_rating_associations.csv", index=False
+                                )
+
+                    instance.run_full_pipeline.side_effect = run_full_pipeline
+                    return instance
+
+                with contextlib.chdir(directory), patch.dict(
+                    os.environ, {"NLP_TOPIC_SELECTION_MODE": mode}, clear=True
+                ), patch("pipeline.AspectSentimentPipeline", side_effect=create_pipeline), \
+                        patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv") as download, \
+                        patch("sys.argv", ["real_reviews.py", "--runs", "2"]), \
+                        contextlib.redirect_stdout(None):
+                    runpy.run_path(script, run_name="__main__")
+                    root = Path("results_electronics")
+                    summary = pd.read_csv(root / "repeated_comparison_summary.csv")
+                    sweep = pd.read_csv(root / "repeated_topic_count_metrics.csv")
+                    associations = pd.read_csv(root / "repeated_topic_associations.csv")
+                    self.assertEqual(set(summary["run"]), {1, 2})
+                    self.assertEqual(len(summary), 8 if mode == "independent" else 4)
+                    self.assertEqual(sweep["run"].tolist(), [1, 1, 2, 2])
+                    self.assertEqual(set(associations["run"]), {1, 2})
+                    self.assertEqual(set(associations["comparison_mode"]),
+                                     {"independent", "matched"} if mode == "independent" else {"matched"})
+                    self.assertEqual(calls, [root / "run_001", root / "run_002"])
+                    download.assert_called_once()
+
+    def test_repeated_runs_do_not_overwrite_existing_outputs(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            existing = Path("results_electronics/run_002")
+            existing.mkdir(parents=True)
+            (existing / "human_worksheet_1.csv").write_text("keep")
+            with patch("kagglehub.dataset_download") as download, \
+                    patch("sys.argv", ["real_reviews.py", "--runs", "2"]):
+                with self.assertRaisesRegex(FileExistsError, "run_002"):
+                    runpy.run_path(script, run_name="__main__")
+                download.assert_not_called()
+            self.assertEqual((existing / "human_worksheet_1.csv").read_text(), "keep")
+
+    def test_failed_repeat_does_not_export_complete_looking_tables(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv"), \
+                patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
+                patch("sys.argv", ["real_reviews.py", "--runs", "2"]), \
+                contextlib.redirect_stdout(None):
+            pipeline_class.return_value.run_full_pipeline.side_effect = [None, RuntimeError("run failed")]
+            with self.assertRaisesRegex(RuntimeError, "run failed"):
+                runpy.run_path(script, run_name="__main__")
+            self.assertFalse(Path("results_electronics/repeated_comparison_summary.csv").exists())
 
 
 if __name__ == "__main__":

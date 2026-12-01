@@ -133,6 +133,27 @@ shared override; conflicting counts are rejected in matched mode. Runs in a
 directory with existing human worksheets are rejected to protect annotations.
 Use a new output directory for subsequent comparisons.
 
+To repeat the complete real-review experiment, pass a positive integer:
+
+```python
+%run real_reviews.py --runs 3
+```
+
+In a terminal, use `python real_reviews.py --runs 3`. The default is one run
+and retains the original `results_electronics/` layout. With multiple runs,
+each run has its own `results_electronics/run_001/`, `run_002/`, etc.,
+including separate matched comparisons and human worksheets. Three combined
+tables are written after all runs succeed: `repeated_comparison_summary.csv`,
+`repeated_topic_count_metrics.csv`, and `repeated_topic_associations.csv`.
+Their `run` column identifies the source run; topic IDs are not matched or
+averaged across runs. Existing repeated-run directories or tables are never
+overwritten.
+
+Each repetition uses the existing fixed sampling and model seeds, so it
+checks repeatability of the same configuration, not stability across
+independent seeds. Every run rescans the source data and retrains the models;
+allow proportionally more time and compute.
+
 If Kaggle requires authentication or consent, accept the dataset's terms
 on its page and configure authentication as described in the
 [KaggleHub documentation](https://github.com/Kaggle/kagglehub#authenticate).

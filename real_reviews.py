@@ -1,8 +1,11 @@
 """Electronics sweep followed by multi-metric or explicitly selected models."""
 
+import argparse
 import os
+from pathlib import Path
 
 import kagglehub
+import pandas as pd
 
 from pipeline import AspectSentimentPipeline
 
@@ -23,27 +26,105 @@ def selected_count(name):
     return count
 
 
-shared = selected_count("NLP_FINAL_TOPIC_COUNT")
-lda_count = selected_count("NLP_LDA_TOPIC_COUNT")
-bertopic_count = selected_count("NLP_BERTOPIC_TOPIC_COUNT")
-mode = os.environ.get("NLP_TOPIC_SELECTION_MODE", "independent")
-if mode not in {"independent", "matched"}:
-    raise ValueError("NLP_TOPIC_SELECTION_MODE must be 'independent' or 'matched'.")
-matched_count = selected_count("NLP_MATCHED_TOPIC_COUNT")
-if matched_count is None and mode == "independent":
-    matched_count = 7
+def positive_integer(value):
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
 
-print("Fetching Amazon Electronics reviews from Kaggle...")
-reviews_path = kagglehub.dataset_download(
-    "cynthiarempel/amazon-us-customer-reviews-dataset",
-    path="amazon_reviews_us_Electronics_v1_00.tsv",
-)
-print(f"Review data: {reviews_path}")
 
-pipeline = AspectSentimentPipeline(output_dir="results_electronics")
-pipeline.run_full_pipeline(
-    filepath=reviews_path, use_demo=False, num_topics=shared,
-    lda_num_topics=lda_count, bertopic_num_topics=bertopic_count,
-    selection_mode=mode, sample_per_rating=1000, optimize_lda=True,
-    matched_topic_count=matched_count,
-)
+def export_repeated_results(output_dir, run_dirs, matched_count):
+    """Combine completed runs without averaging unrelated topic identifiers."""
+    summaries, sweeps, associations = [], [], []
+    for run_number, directory in enumerate(run_dirs, start=1):
+        summary_name = "independent_matched_summary.csv" if matched_count is not None else "comparison_summary.csv"
+        summary = pd.read_csv(directory / summary_name)
+        summary.insert(0, "run", run_number)
+        summaries.append(summary)
+
+        sweep = pd.read_csv(directory / "coherence_comparison.csv")
+        sweep.insert(0, "run", run_number)
+        sweeps.append(sweep)
+
+        if matched_count is not None:
+            association = pd.read_csv(directory / "independent_matched_associations.csv")
+        else:
+            frames = []
+            for model in ("lda", "bertopic"):
+                model_summary = summary.loc[summary["model"] == model]
+                if len(model_summary) != 1:
+                    raise ValueError(f"Run {run_number} must have one primary {model} summary.")
+                frame = pd.read_csv(directory / f"{model}_rating_associations.csv")
+                frame["model"] = model
+                frame["comparison_mode"] = model_summary.iloc[0]["comparison_mode"]
+                frame["topic_count"] = model_summary.iloc[0]["topic_count"]
+                frames.append(frame)
+            association = pd.concat(frames, ignore_index=True)
+        association.insert(0, "run", run_number)
+        associations.append(association)
+
+    for filename, frames in (
+        ("repeated_comparison_summary.csv", summaries),
+        ("repeated_topic_count_metrics.csv", sweeps),
+        ("repeated_topic_associations.csv", associations),
+    ):
+        pd.concat(frames, ignore_index=True).to_csv(output_dir / filename, index=False)
+        print(f"Saved {output_dir / filename}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=positive_integer, default=1,
+                        help="number of complete real-review experiments (default: 1)")
+    args = parser.parse_args(argv)
+
+    shared = selected_count("NLP_FINAL_TOPIC_COUNT")
+    lda_count = selected_count("NLP_LDA_TOPIC_COUNT")
+    bertopic_count = selected_count("NLP_BERTOPIC_TOPIC_COUNT")
+    mode = os.environ.get("NLP_TOPIC_SELECTION_MODE", "independent")
+    if mode not in {"independent", "matched"}:
+        raise ValueError("NLP_TOPIC_SELECTION_MODE must be 'independent' or 'matched'.")
+    matched_count = selected_count("NLP_MATCHED_TOPIC_COUNT")
+    if matched_count is None and mode == "independent":
+        matched_count = 7
+
+    output_dir = Path("results_electronics")
+    run_dirs = ([output_dir] if args.runs == 1 else [
+        output_dir / f"run_{run_number:03d}" for run_number in range(1, args.runs + 1)
+    ])
+    if args.runs > 1:
+        output_files = [
+            output_dir / "repeated_comparison_summary.csv",
+            output_dir / "repeated_topic_count_metrics.csv",
+            output_dir / "repeated_topic_associations.csv",
+        ]
+        existing = [path for path in [*run_dirs, *output_files] if path.exists()]
+        if existing:
+            raise FileExistsError(f"Repeated-run output already exists: {existing[0]}")
+
+    print("Fetching Amazon Electronics reviews from Kaggle...")
+    reviews_path = kagglehub.dataset_download(
+        "cynthiarempel/amazon-us-customer-reviews-dataset",
+        path="amazon_reviews_us_Electronics_v1_00.tsv",
+    )
+    print(f"Review data: {reviews_path}")
+
+    for run_number, directory in enumerate(run_dirs, start=1):
+        if args.runs > 1:
+            print(f"\nRunning experiment {run_number} of {args.runs}...")
+        pipeline = AspectSentimentPipeline(output_dir=str(directory))
+        pipeline.run_full_pipeline(
+            filepath=reviews_path, use_demo=False, num_topics=shared,
+            lda_num_topics=lda_count, bertopic_num_topics=bertopic_count,
+            selection_mode=mode, sample_per_rating=1000, optimize_lda=True,
+            matched_topic_count=matched_count,
+        )
+    if args.runs > 1:
+        export_repeated_results(output_dir, run_dirs, matched_count)
+
+
+if __name__ == "__main__":
+    main()
