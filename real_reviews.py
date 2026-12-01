@@ -79,6 +79,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=positive_integer, default=1,
                         help="number of complete real-review experiments (default: 1)")
+    parser.add_argument("--sampling-seed", type=int, default=42,
+                        help="starting seed for the run samples (default: 42)")
     args = parser.parse_args(argv)
 
     shared = selected_count("NLP_FINAL_TOPIC_COUNT")
@@ -112,11 +114,15 @@ def main(argv=None):
     )
     print(f"Review data: {reviews_path}")
 
-    pipeline = AspectSentimentPipeline(output_dir=str(run_dirs[0]))
-    print("Preprocessing all valid unique reviews and preparing seeded samples...")
+    pipeline = AspectSentimentPipeline(output_dir=str(output_dir))
+    print("Scanning reviews and preparing seeded samples...")
     samples = pipeline.prepare_sampled_reviews(
-        reviews_path, sample_per_rating=1000, random_states=range(42, 42 + args.runs),
+        reviews_path, sample_per_rating=1000,
+        random_states=range(args.sampling_seed, args.sampling_seed + args.runs),
     )
+    if args.runs > 1:
+        pipeline.output_dir = run_dirs[0]
+        pipeline.output_dir.mkdir(parents=True, exist_ok=True)
     for run_number, directory in enumerate(run_dirs, start=1):
         if args.runs > 1:
             print(f"\nRunning experiment {run_number} of {args.runs}...")

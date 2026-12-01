@@ -31,7 +31,7 @@ from sklearn.metrics import adjusted_rand_score
 
 @dataclass(frozen=True)
 class PreparedReviews:
-    """A sampled set of reviews preprocessed during the shared file scan."""
+    """A raw review sample selected during a shared source scan."""
 
     dataframe: pd.DataFrame
     dataset_manifest: dict
@@ -182,11 +182,20 @@ class AspectSentimentPipeline:
         return self.df
 
     def prepare_sampled_reviews(self, filepath, sample_per_rating, random_states, chunksize=50000):
-        """Preprocess the complete valid dataset once and prepare seeded samples."""
+        """Select distinct, seeded samples without preprocessing the source."""
         samples = AmazonReviewsDataLoader.sample_complete_file_many(
             filepath, samples_per_rating=sample_per_rating,
-            random_states=random_states, preprocessor=self.preprocessor, chunksize=chunksize,
+            random_states=random_states, chunksize=chunksize,
         )
+        seen = {}
+        for _, manifest in samples:
+            ids = frozenset(manifest["review_ids"])
+            if ids in seen:
+                raise ValueError(
+                    f"Sampling seeds {seen[ids]} and {manifest['seed']} produced identical review sets. "
+                    "Use a different starting sampling seed, fewer runs, or more source reviews."
+                )
+            seen[ids] = manifest["seed"]
         configuration = (str(Path(filepath).resolve()), False, None, sample_per_rating)
         return [
             PreparedReviews(
@@ -203,7 +212,6 @@ class AspectSentimentPipeline:
         if prepared.stop_words != frozenset(self.preprocessor.stop_words):
             raise ValueError("Prepared reviews do not match the LDA stopword configuration.")
         self.df = prepared.dataframe.copy(deep=True)
-        self.df["tokens"] = self.df["tokens"].map(list)
         manifest = deepcopy(prepared.dataset_manifest)
         self.dataset_selection = {"type": "rating_stratified", **manifest}
         self.lda_model.model = None
@@ -212,8 +220,7 @@ class AspectSentimentPipeline:
         self.bertopic_model.embedding_texts = None
         with (self.output_dir / "dataset_manifest.json").open("w", encoding="utf-8") as file:
             json.dump(manifest, file, indent=2)
-        print(f"Using preprocessed sample with seed {manifest['seed']}.")
-        self._prepare_analysis_cohort()
+        print(f"Using review sample with seed {manifest['seed']}.")
 
     def compare_topic_counts(
         self,
@@ -1107,7 +1114,7 @@ class AspectSentimentPipeline:
         With optimize_lda, use multi-metric selection unless explicitly overridden.
         num_topics overrides both models; model-specific overrides take precedence.
         matched_topic_count optionally adds a separate matched-count analysis.
-        prepared_data uses a sample preprocessed during a shared source scan.
+        prepared_data uses a raw sample selected during a shared source scan.
         """
         if use_demo is None:
             use_demo = not bool(filepath)
@@ -1141,9 +1148,9 @@ class AspectSentimentPipeline:
                     nrows=nrows,
                     sample_per_rating=sample_per_rating
                 )
-                self.preprocess_data()
             else:
                 self._restore_prepared_reviews(prepared_data, input_configuration)
+            self.preprocess_data()
             if selection_mode not in {"independent", "matched"}:
                 raise ValueError("selection_mode must be 'independent' or 'matched'.")
 

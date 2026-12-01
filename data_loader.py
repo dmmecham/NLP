@@ -50,13 +50,8 @@ class AmazonReviewsDataLoader:
 
     @classmethod
     def sample_complete_file_many(cls, filepath, samples_per_rating=1000,
-                                  random_states=(42,), chunksize=50000,
-                                  preprocessor=None):
-        """Validate once and produce order-independent samples for multiple seeds.
-
-        If supplied, the preprocessor processes each valid unique review once
-        before sampling. Samples retain both resulting text representations.
-        """
+                                  random_states=(42,), chunksize=50000):
+        """Validate once and produce order-independent samples for multiple seeds."""
         if samples_per_rating < 1:
             raise ValueError("samples_per_rating must be at least 1.")
         random_states = tuple(random_states)
@@ -104,9 +99,6 @@ class AmazonReviewsDataLoader:
             if not valid:
                 continue
             frame = pd.DataFrame(valid, columns=["review_id", "text", "rating"])
-            if preprocessor is not None:
-                frame = preprocessor.process_reviews_df(frame, text_column="text")
-                print(f"Preprocessed {counts['valid_unique']} valid unique reviews.", flush=True)
             records = frame.to_dict("records")
             for index, random_state in enumerate(random_states):
                 for record in records:
@@ -136,8 +128,6 @@ class AmazonReviewsDataLoader:
                 "counts": {**counts, "final": len(result)},
                 "review_ids": [item[1] for item in selected],
             }
-            if preprocessor is not None:
-                manifest["preprocessing_scope"] = "all_valid_unique_reviews_before_sampling"
             samples.append((result, manifest))
         return samples
 

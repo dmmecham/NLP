@@ -16,7 +16,7 @@ from lda_model import LDATopicModel
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
-    def test_seeded_samples_preprocess_each_valid_review_once(self):
+    def test_seeded_samples_preprocess_only_each_run_sample(self):
         terms = ["battery screen", "battery charger", "screen charger", "screen display"]
         rows = [{"text": f"{terms[i % 4]} item{i}", "rating": i % 5 + 1}
                 for i in range(60)]
@@ -35,23 +35,16 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 "analyze_sentiment_bertopic", "evaluate_and_compare",
                 "generate_visualizations", "save_experiment_manifest",
             ), DEFAULT)
-            processed = []
-            normalize = first.preprocessor.process_reviews_df
-
-            def record_normalization(frame, **options):
-                processed.extend(frame["text"].tolist())
-                return normalize(frame, **options)
-
             with patch.object(
                 AmazonReviewsDataLoader, "sample_complete_file_many",
                 wraps=AmazonReviewsDataLoader.sample_complete_file_many,
             ) as load, patch.object(
                 first.preprocessor, "process_reviews_df",
-                side_effect=record_normalization,
-            ), patch.object(
+                wraps=first.preprocessor.process_reviews_df,
+            ) as first_normalize, patch.object(
                 second.preprocessor, "process_reviews_df",
-                side_effect=AssertionError("normalized twice"),
-            ), patch.object(
+                wraps=second.preprocessor.process_reviews_df,
+            ) as second_normalize, patch.object(
                 first.lda_model, "create_dictionary_and_corpus",
                 wraps=first.lda_model.create_dictionary_and_corpus,
             ) as first_dictionary, patch.object(
@@ -60,18 +53,23 @@ class PipelineDataSelectionTest(unittest.TestCase):
             ) as second_dictionary, patch.multiple(first, **mocked_steps), patch.multiple(second, **mocked_steps), \
                     contextlib.redirect_stdout(None):
                 prepared = first.prepare_sampled_reviews(str(path), 3, (42, 43), chunksize=7)
+                first_normalize.assert_not_called()
+                second_normalize.assert_not_called()
+                self.assertEqual(list(prepared[0].dataframe.columns), ["text", "rating"])
                 first.run_full_pipeline(**kwargs, prepared_data=prepared[0])
                 second.run_full_pipeline(**kwargs, prepared_data=prepared[1])
                 self.assertEqual(load.call_count, 1)
                 first_dictionary.assert_called_once()
                 second_dictionary.assert_called_once()
+                for normalized, sample in zip((first_normalize, second_normalize), prepared):
+                    normalized.assert_called_once()
+                    pd.testing.assert_frame_equal(normalized.call_args.args[0], sample.dataframe)
 
-            self.assertCountEqual(processed, [row["text"] for row in rows])
-            self.assertEqual(len(processed), len(set(processed)))
             manifests = [json.loads((root / name / "dataset_manifest.json").read_text())
                          for name in ("first", "second")]
             self.assertEqual([manifest["seed"] for manifest in manifests], [42, 43])
             self.assertNotEqual(set(manifests[0]["review_ids"]), set(manifests[1]["review_ids"]))
+            self.assertTrue(set(manifests[0]["review_ids"]) & set(manifests[1]["review_ids"]))
             for index, manifest in enumerate(manifests):
                 self.assertEqual(manifest["counts"]["valid_unique"], 60)
                 self.assertEqual(manifest["counts"]["final"], 15)
@@ -93,11 +91,8 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 sample, expected = AmazonReviewsDataLoader.sample_complete_file(
                     path, samples_per_rating=3, random_state=42 + index, chunksize=7
                 )
-                expected["preprocessing_scope"] = "all_valid_unique_reviews_before_sampling"
                 self.assertEqual(manifest, expected)
-                pd.testing.assert_frame_equal(
-                    prepared[index].dataframe, first.preprocessor.process_reviews_df(sample)
-                )
+                pd.testing.assert_frame_equal(prepared[index].dataframe, sample)
                 self.assertEqual(prepared[index].dataframe["rating"].value_counts().to_dict(),
                                  {1: 3, 2: 3, 3: 3, 4: 3, 5: 3})
                 audit = pd.read_csv(root / ("first" if index == 0 else "second") / "analysis_cohort.csv")
@@ -109,7 +104,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 self.assertEqual(repeated[index].dataset_manifest, manifests[index])
                 pd.testing.assert_frame_equal(repeated[index].dataframe, prepared[index].dataframe)
             second.df.iloc[0]["tokens"].append("changed")
-            self.assertNotIn("changed", prepared[1].dataframe.iloc[0]["tokens"])
+            self.assertNotIn("tokens", prepared[1].dataframe)
 
             third = AspectSentimentPipeline(output_dir=str(root / "third"))
             with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
@@ -119,6 +114,25 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 third.preprocessor.stop_words.add("changed")
                 with self.assertRaisesRegex(ValueError, "stopword configuration"):
                     third.run_full_pipeline(**kwargs, prepared_data=prepared[0])
+
+    def test_repeated_samples_reject_identical_review_sets(self):
+        reviews = pd.DataFrame({
+            "text": ["battery", "screen", "charger"], "rating": [1, 2, 5],
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reviews.csv"
+            reviews.to_csv(path, index=False)
+            pipeline = AspectSentimentPipeline(output_dir=str(Path(directory) / "results"))
+            with self.assertRaisesRegex(ValueError, "seeds 42 and 43.*identical review sets"):
+                pipeline.prepare_sampled_reviews(str(path), 10, (42, 43), chunksize=2)
+            script = str(Path(__file__).with_name("real_reviews.py"))
+            with contextlib.chdir(directory), \
+                    patch("kagglehub.dataset_download", return_value=str(path)), \
+                    patch("sys.argv", ["real_reviews.py", "--runs", "2"]), \
+                    contextlib.redirect_stdout(None):
+                with self.assertRaisesRegex(ValueError, "identical review sets"):
+                    runpy.run_path(script, run_name="__main__")
+                self.assertFalse(Path("results_electronics/run_001").exists())
 
     def test_empty_lda_bags_excluded_from_both_models_cohort(self):
         from unittest.mock import Mock
@@ -298,9 +312,13 @@ class PipelineDataSelectionTest(unittest.TestCase):
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, patch(
             "kagglehub.dataset_download", return_value="/cache/reviews.tsv"
         ), patch.dict(os.environ, {"NLP_FINAL_TOPIC_COUNT": "9"}), \
-                patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
+                patch("sys.argv", ["real_reviews.py", "--sampling-seed", "123"]), \
+                contextlib.redirect_stdout(None):
             pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
             runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
+        pipeline_class.return_value.prepare_sampled_reviews.assert_called_once_with(
+            "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 124)
+        )
         args = pipeline_class.return_value.run_full_pipeline.call_args.kwargs
         self.assertEqual(args["num_topics"], 9)
         self.assertTrue(args["optimize_lda"])
@@ -347,11 +365,13 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     target = Path(output_dir)
                     calls.append(target)
                     instance = Mock()
+                    instance.output_dir = target
                     instance.prepare_sampled_reviews.return_value = prepared
 
                     def run_full_pipeline(**kwargs):
+                        target = instance.output_dir
                         run_options.append(kwargs)
-                        target.mkdir(parents=True)
+                        target.mkdir(parents=True, exist_ok=True)
                         rows = pd.DataFrame([
                             {"model": model, "comparison_mode": mode, "topic_count": 5,
                              "coherence": -len(calls)}
@@ -398,7 +418,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     self.assertEqual(set(associations["run"]), {1, 2, 3})
                     self.assertEqual(set(associations["comparison_mode"]),
                                      {"independent", "matched"} if mode == "independent" else {"matched"})
-                    self.assertEqual(calls, [root / "run_001", root / "run_002", root / "run_003"])
+                    self.assertEqual(calls, [root, root / "run_002", root / "run_003"])
                     for index, options in enumerate(run_options):
                         self.assertIs(options["prepared_data"], prepared[index])
                     download.assert_called_once()
