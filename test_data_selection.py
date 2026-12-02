@@ -16,6 +16,13 @@ from lda_model import LDATopicModel
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    @staticmethod
+    def run_script_without_spreadsheet():
+        module = runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
+        main = module["main"]
+        with patch.dict(main.__globals__, {"export_results_spreadsheet": Mock()}):
+            main()
+
     def test_seeded_samples_preprocess_only_each_run_sample(self):
         terms = ["battery screen", "battery charger", "screen charger", "screen display"]
         rows = [{"text": f"{terms[i % 4]} item{i}", "rating": i % 5 + 1}
@@ -288,7 +295,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 patch("sys.argv", ["real_reviews.py"]), contextlib.redirect_stdout(None):
             del os.environ["NLP_FINAL_TOPIC_COUNT"]
             pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
-            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
+            self.run_script_without_spreadsheet()
 
         download.assert_called_once_with(
             "cynthiarempel/amazon-us-customer-reviews-dataset",
@@ -315,7 +322,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 patch("sys.argv", ["real_reviews.py", "--sampling-seed", "123"]), \
                 contextlib.redirect_stdout(None):
             pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
-            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
+            self.run_script_without_spreadsheet()
         pipeline_class.return_value.prepare_sampled_reviews.assert_called_once_with(
             "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 124)
         )
@@ -323,13 +330,24 @@ class PipelineDataSelectionTest(unittest.TestCase):
         self.assertEqual(args["num_topics"], 9)
         self.assertTrue(args["optimize_lda"])
 
+    def test_base_seed_sets_consecutive_sampling_seeds(self):
+        with patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
+                patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv"), \
+                patch("sys.argv", ["real_reviews.py", "--base-seed", "123"]), \
+                contextlib.redirect_stdout(None):
+            pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
+            self.run_script_without_spreadsheet()
+        pipeline_class.return_value.prepare_sampled_reviews.assert_called_once_with(
+            "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 124)
+        )
+
     def test_explicit_one_run_keeps_original_output_layout(self):
         with patch("pipeline.AspectSentimentPipeline") as pipeline_class, \
                 patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv"), \
                 patch("sys.argv", ["real_reviews.py", "--runs", "1"]), \
                 contextlib.redirect_stdout(None):
             pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
-            runpy.run_path(str(Path(__file__).with_name("real_reviews.py")), run_name="__main__")
+            self.run_script_without_spreadsheet()
         pipeline_class.assert_called_once_with(output_dir="results_electronics")
         pipeline_class.return_value.run_full_pipeline.assert_called_once()
 
@@ -358,6 +376,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
         for mode in ("independent", "matched"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 calls = []
+                instances = []
                 run_options = []
                 prepared = [object(), object(), object()]
 
@@ -365,6 +384,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     target = Path(output_dir)
                     calls.append(target)
                     instance = Mock()
+                    instances.append(instance)
                     instance.output_dir = target
                     instance.prepare_sampled_reviews.return_value = prepared
 
@@ -378,11 +398,50 @@ class PipelineDataSelectionTest(unittest.TestCase):
                             for model in ("lda", "bertopic")
                         ])
                         rows.to_csv(target / "comparison_summary.csv", index=False)
-                        pd.DataFrame({"num_topics": [5, 7], "lda_coherence": [-1, -2]}).to_csv(
-                            target / "coherence_comparison.csv", index=False
+                        sweep = {"num_topics": [5, 7]}
+                        for model in ("lda", "bertopic"):
+                            sweep.update({
+                                f"{model}_coherence": [-1, -2],
+                                f"{model}_diversity": [.5, .6],
+                                f"{model}_actual_topics": [5, 7],
+                                f"{model}_min_topic_size": [2, 1],
+                                f"{model}_max_topic_size": [10, 8],
+                            })
+                        pd.DataFrame(sweep).to_csv(target / "coherence_comparison.csv", index=False)
+                        pd.DataFrame({"model": ["LDA", "BERTopic"], "num_topics": [5, 5],
+                                      "topic_id": [0, 0], "review_count": [10, 8]}).to_csv(
+                            target / "topic_count_sizes.csv", index=False
                         )
+                        pd.DataFrame({"num_topics": [5, 7], "lda_eligible": [True, True]}).to_csv(
+                            target / "topic_count_selection.csv", index=False
+                        )
+                        (target / "dataset_manifest.json").write_text(json.dumps({
+                            "source": "synthetic.csv", "seed": 122 + len(run_options),
+                            "samples_per_rating": 1000, "counts": {"raw": 100, "final": 100},
+                        }))
+
+                        def write_details(output, summary):
+                            output.mkdir(parents=True, exist_ok=True)
+                            summary.to_csv(output / "comparison_summary.csv", index=False)
+                            pd.DataFrame({
+                                "model": ["lda", "bertopic"], "seed_1": [42, 42],
+                                "seed_2": [43, 43], "matched_jaccard": [.5, .7],
+                                "assignment_ari": [.4, .6],
+                            }).to_csv(output / "topic_stability.csv", index=False)
+                            pd.DataFrame({
+                                "model": ["lda", "bertopic"], "topic_id": [0, 0],
+                                "keywords": ["=1+1", "battery"], "review_count": [10, 8],
+                            }).to_csv(output / "topic_summary.csv", index=False)
+                            for model in ("lda", "bertopic"):
+                                pd.DataFrame({
+                                    "topic_id": [0], "negative_rate_difference": [.1],
+                                    "difference_ci_lower": [.01], "difference_ci_upper": [.19],
+                                }).to_csv(output / f"{model}_rating_associations.csv", index=False)
+
+                        write_details(target, rows)
                         if kwargs["matched_topic_count"] is not None:
                             matched = rows.assign(comparison_mode="matched", topic_count=7)
+                            write_details(target / "matched_7", matched)
                             pd.concat([rows, matched]).to_csv(
                                 target / "independent_matched_summary.csv", index=False
                             )
@@ -392,11 +451,6 @@ class PipelineDataSelectionTest(unittest.TestCase):
                                           "topic_count": [5, 5, 7, 7]}).to_csv(
                                 target / "independent_matched_associations.csv", index=False
                             )
-                        else:
-                            for model in ("lda", "bertopic"):
-                                pd.DataFrame({"topic_id": [0], "negative_rate_difference": [.1]}).to_csv(
-                                    target / f"{model}_rating_associations.csv", index=False
-                                )
 
                     instance.run_full_pipeline.side_effect = run_full_pipeline
                     return instance
@@ -405,7 +459,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     os.environ, {"NLP_TOPIC_SELECTION_MODE": mode}, clear=True
                 ), patch("pipeline.AspectSentimentPipeline", side_effect=create_pipeline), \
                         patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv") as download, \
-                        patch("sys.argv", ["real_reviews.py", "--runs", "3"]), \
+                        patch("sys.argv", ["real_reviews.py", "--runs", "3", "--base-seed", "123"]), \
                         contextlib.redirect_stdout(None):
                     runpy.run_path(script, run_name="__main__")
                     root = Path("results_electronics")
@@ -419,9 +473,54 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     self.assertEqual(set(associations["comparison_mode"]),
                                      {"independent", "matched"} if mode == "independent" else {"matched"})
                     self.assertEqual(calls, [root, root / "run_002", root / "run_003"])
+                    instances[0].prepare_sampled_reviews.assert_called_once_with(
+                        "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 126)
+                    )
                     for index, options in enumerate(run_options):
                         self.assertIs(options["prepared_data"], prepared[index])
                     download.assert_called_once()
+                    workbook = root / "experiment_results.xlsx"
+                    with pd.ExcelFile(workbook, engine="openpyxl") as file:
+                        self.assertEqual(set(file.sheet_names), {
+                            "runs", "comparison", "sweep", "sweep_sizes", "selection",
+                            "stability", "associations", "topics",
+                        })
+                        comparisons = pd.read_excel(file, sheet_name="comparison")
+                        self.assertEqual(set(comparisons["comparison_scope"]),
+                                         {"primary", "matched"} if mode == "independent" else {"primary"})
+                        self.assertEqual(comparisons["sampling_seed"].tolist(),
+                                         [123] * (4 if mode == "independent" else 2)
+                                         + [124] * (4 if mode == "independent" else 2)
+                                         + [125] * (4 if mode == "independent" else 2))
+                        tidy = pd.read_excel(file, sheet_name="sweep")
+                        self.assertEqual(set(tidy["model"]), {"lda", "bertopic"})
+                        self.assertEqual(len(tidy), 12)
+                        association = pd.read_excel(file, sheet_name="associations")
+                        self.assertEqual(set(association["run"]), {1, 2, 3})
+                        self.assertTrue((association["difference_ci_lower"] == .01).all())
+                        stability = pd.read_excel(file, sheet_name="stability")
+                        self.assertEqual(set(stability["comparison_mode"]),
+                                         {"independent", "matched"} if mode == "independent" else {"matched"})
+                    from openpyxl import load_workbook
+                    book = load_workbook(workbook, data_only=False)
+                    self.assertEqual(book["runs"]["B2"].value, "123")
+                    self.assertEqual(book["runs"]["B2"].data_type, "s")
+                    topics = book["topics"]
+                    keyword_column = next(cell.column for cell in topics[1] if cell.value == "keywords")
+                    self.assertEqual(topics.cell(2, keyword_column).value, "=1+1")
+                    self.assertEqual(topics.cell(2, keyword_column).data_type, "s")
+                    book.close()
+                    from real_reviews import export_results_spreadsheet
+                    single = root / "single_export"
+                    single.mkdir()
+                    export_results_spreadsheet(
+                        single, [root / "run_001"], 7 if mode == "independent" else None
+                    )
+                    single_comparisons = pd.read_excel(
+                        single / "experiment_results.xlsx", sheet_name="comparison"
+                    )
+                    self.assertEqual(set(single_comparisons["run"]), {1})
+                    self.assertEqual(set(single_comparisons["sampling_seed"]), {123})
 
     def test_repeated_runs_do_not_overwrite_existing_outputs(self):
         script = str(Path(__file__).with_name("real_reviews.py"))
@@ -435,6 +534,20 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     runpy.run_path(script, run_name="__main__")
                 download.assert_not_called()
             self.assertEqual((existing / "human_worksheet_1.csv").read_text(), "keep")
+
+    def test_existing_spreadsheet_is_not_overwritten(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            output = Path("results_electronics")
+            output.mkdir()
+            workbook = output / "experiment_results.xlsx"
+            workbook.write_bytes(b"keep")
+            with patch("kagglehub.dataset_download") as download, \
+                    patch("sys.argv", ["real_reviews.py"]):
+                with self.assertRaisesRegex(FileExistsError, "experiment_results.xlsx"):
+                    runpy.run_path(script, run_name="__main__")
+                download.assert_not_called()
+            self.assertEqual(workbook.read_bytes(), b"keep")
 
     def test_failed_repeat_does_not_export_complete_looking_tables(self):
         script = str(Path(__file__).with_name("real_reviews.py"))

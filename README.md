@@ -136,7 +136,7 @@ Use a new output directory for subsequent comparisons.
 To repeat the complete real-review experiment, pass a positive integer:
 
 ```python
-%run real_reviews.py --runs 3
+%run real_reviews.py --runs 3 --base-seed 123
 ```
 
 In a terminal, use `python real_reviews.py --runs 3`. The default is one run
@@ -149,8 +149,23 @@ Their `run` column identifies the source run; topic IDs are not matched or
 averaged across runs. Existing repeated-run directories or tables are never
 overwritten.
 
+Every execution also creates `results_electronics/experiment_results.xlsx`.
+Its filterable sheets contain run metadata, comparison metrics, model-by-topic
+count sweep metrics and sizes, selection results, seed-pair stability, topic
+associations (including confidence intervals), and topic descriptors. Each row
+records its run and sampling seed; `comparison_scope` distinguishes the primary
+analysis from the additional matched comparison. Topic IDs are local to a run
+and model, not matched across runs.
+The workbook contains unblinded topic identities and should not be shared with
+researchers before blinded evaluation. Existing workbooks are not overwritten.
+Missing numerical results appear as blank cells; inspect the original CSV
+audits for excluded terms and invalid scores. The CSV files remain available.
+
 Each run uses a different, reproducible sampling seed: 42, 43, 44, and so on.
-Use `--sampling-seed 123` to change the starting seed. The source is scanned
+Use `--base-seed 123` to change the starting seed; the earlier
+`--sampling-seed` option remains an alias. For example, three runs then use
+sampling seeds 123, 124, and 125. This option changes sampling only; model and
+stability seeds remain fixed. The source is scanned
 once to select rating-stratified samples; each run then preprocesses only its
 own sample, including reviews that also appear in other runs. Samples may
 overlap, but identical review sets are rejected before modeling. If the

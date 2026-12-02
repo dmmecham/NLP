@@ -1,8 +1,10 @@
 """Electronics sweep followed by multi-metric or explicitly selected models."""
 
 import argparse
+import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import kagglehub
 import pandas as pd
@@ -75,12 +77,93 @@ def export_repeated_results(output_dir, run_dirs, matched_count):
         print(f"Saved {output_dir / filename}")
 
 
+def export_results_spreadsheet(output_dir, run_dirs, matched_count):
+    """Export run-level tables without aggregating unrelated topics."""
+    tables = {name: [] for name in (
+        "runs", "comparison", "sweep", "sweep_sizes", "selection",
+        "stability", "associations", "topics",
+    )}
+
+    def add(name, frame, run_number, seed):
+        frame = frame.copy()
+        frame.insert(0, "sampling_seed", str(seed))
+        frame.insert(0, "run", run_number)
+        tables[name].append(frame)
+
+    for run_number, directory in enumerate(run_dirs, start=1):
+        with (directory / "dataset_manifest.json").open(encoding="utf-8") as file:
+            manifest = json.load(file)
+        seed = manifest["seed"]
+        add("runs", pd.DataFrame([{
+            "source": manifest["source"], "samples_per_rating": manifest["samples_per_rating"],
+            **manifest["counts"],
+        }]), run_number, seed)
+        sweep = pd.read_csv(directory / "coherence_comparison.csv")
+        metrics = ("coherence", "diversity", "actual_topics", "min_topic_size", "max_topic_size")
+        for model in ("lda", "bertopic"):
+            columns = {f"{model}_{metric}": metric for metric in metrics}
+            frame = sweep[["num_topics", *columns]].rename(columns=columns)
+            frame.insert(0, "model", model)
+            add("sweep", frame, run_number, seed)
+        sizes = pd.read_csv(directory / "topic_count_sizes.csv")
+        sizes["model"] = sizes["model"].str.lower()
+        add("sweep_sizes", sizes, run_number, seed)
+        add("selection", pd.read_csv(directory / "topic_count_selection.csv"), run_number, seed)
+
+        comparisons = [(directory, "primary")]
+        if matched_count is not None:
+            comparisons.append((directory / f"matched_{matched_count}", "matched"))
+        for comparison_dir, scope in comparisons:
+            comparison = pd.read_csv(comparison_dir / "comparison_summary.csv")
+            comparison.insert(0, "comparison_scope", scope)
+            add("comparison", comparison, run_number, seed)
+            reference = comparison[["model", "comparison_mode", "topic_count"]]
+            for name, filename in (("stability", "topic_stability.csv"),
+                                   ("topics", "topic_summary.csv")):
+                frame = pd.read_csv(comparison_dir / filename).merge(
+                    reference, on="model", how="left", validate="many_to_one"
+                )
+                if frame["comparison_mode"].isna().any() or frame["topic_count"].isna().any():
+                    raise ValueError(f"{filename} contains a model missing from its comparison summary.")
+                frame.insert(0, "comparison_scope", scope)
+                add(name, frame, run_number, seed)
+            for model in ("lda", "bertopic"):
+                metadata = reference.loc[reference["model"] == model]
+                if len(metadata) != 1:
+                    raise ValueError(f"Expected exactly one {model} comparison in {comparison_dir}.")
+                frame = pd.read_csv(comparison_dir / f"{model}_rating_associations.csv")
+                frame.insert(0, "topic_count", int(metadata.iloc[0]["topic_count"]))
+                frame.insert(0, "model", model)
+                frame.insert(0, "comparison_mode", metadata.iloc[0]["comparison_mode"])
+                frame.insert(0, "comparison_scope", scope)
+                add("associations", frame, run_number, seed)
+
+    output = output_dir / "experiment_results.xlsx"
+    with NamedTemporaryFile(dir=output_dir, suffix=".xlsx", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with pd.ExcelWriter(temporary_path, engine="openpyxl") as writer:
+            for name, frames in tables.items():
+                frame = pd.concat(frames, ignore_index=True)
+                frame.to_excel(writer, sheet_name=name, index=False, freeze_panes=(1, 0))
+                sheet = writer.sheets[name]
+                sheet.auto_filter.ref = sheet.dimensions
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        if cell.data_type == "f":
+                            cell.data_type = "s"
+        os.replace(temporary_path, output)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    print(f"Saved {output}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=positive_integer, default=1,
                         help="number of complete real-review experiments (default: 1)")
-    parser.add_argument("--sampling-seed", type=int, default=42,
-                        help="starting seed for the run samples (default: 42)")
+    parser.add_argument("--base-seed", "--sampling-seed", dest="sampling_seed", type=int, default=42,
+                        help="starting sampling seed (default: 42); model seeds remain fixed")
     args = parser.parse_args(argv)
 
     shared = selected_count("NLP_FINAL_TOPIC_COUNT")
@@ -106,6 +189,9 @@ def main(argv=None):
         existing = [path for path in [*run_dirs, *output_files] if path.exists()]
         if existing:
             raise FileExistsError(f"Repeated-run output already exists: {existing[0]}")
+    workbook = output_dir / "experiment_results.xlsx"
+    if workbook.exists():
+        raise FileExistsError(f"Experiment workbook already exists: {workbook}")
 
     print("Fetching Amazon Electronics reviews from Kaggle...")
     reviews_path = kagglehub.dataset_download(
@@ -137,6 +223,7 @@ def main(argv=None):
         pipeline.run_full_pipeline(**options)
     if args.runs > 1:
         export_repeated_results(output_dir, run_dirs, matched_count)
+    export_results_spreadsheet(output_dir, run_dirs, matched_count)
 
 
 if __name__ == "__main__":

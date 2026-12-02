@@ -898,7 +898,7 @@ class AspectSentimentPipeline:
         ).stdout.strip())
         packages = ("numpy", "pandas", "scikit-learn", "scipy", "gensim", "nltk",
                     "bertopic", "sentence-transformers", "umap-learn", "torch",
-                    "transformers", "kagglehub", "matplotlib", "seaborn")
+                    "transformers", "kagglehub", "matplotlib", "seaborn", "openpyxl")
         versions = {}
         for package in packages:
             try:
