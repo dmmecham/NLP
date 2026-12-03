@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import io
 import json
 import os
 import runpy
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import DEFAULT, Mock, patch
+from zipfile import ZipFile
 
 import pandas as pd
 
@@ -20,7 +22,9 @@ class PipelineDataSelectionTest(unittest.TestCase):
     def run_script_without_spreadsheet():
         module = runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
         main = module["main"]
-        with patch.dict(main.__globals__, {"export_results_spreadsheet": Mock()}):
+        with patch.dict(main.__globals__, {
+            "export_results_spreadsheet": Mock(), "export_results_archive": Mock(),
+        }):
             main()
 
     def test_seeded_samples_preprocess_only_each_run_sample(self):
@@ -455,14 +459,28 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     instance.run_full_pipeline.side_effect = run_full_pipeline
                     return instance
 
+                output = io.StringIO()
                 with contextlib.chdir(directory), patch.dict(
                     os.environ, {"NLP_TOPIC_SELECTION_MODE": mode}, clear=True
                 ), patch("pipeline.AspectSentimentPipeline", side_effect=create_pipeline), \
                         patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv") as download, \
                         patch("sys.argv", ["real_reviews.py", "--runs", "3", "--base-seed", "123"]), \
-                        contextlib.redirect_stdout(None):
+                        contextlib.redirect_stdout(output):
                     runpy.run_path(script, run_name="__main__")
                     root = Path("results_electronics")
+                    archive = root / "all_results.zip"
+                    self.assertIn(f"All results archive: {archive.resolve()}", output.getvalue())
+                    expected_files = {
+                        path.relative_to(root).as_posix()
+                        for run_index in range(1, 4)
+                        for path in (root / f"run_{run_index:03d}").rglob("*")
+                        if path.is_file()
+                    } | {"experiment_results.xlsx", "repeated_comparison_summary.csv",
+                         "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv"}
+                    with ZipFile(archive) as zipped:
+                        self.assertEqual(set(zipped.namelist()), expected_files)
+                        for name in expected_files:
+                            self.assertEqual(zipped.read(name), (root / name).read_bytes())
                     summary = pd.read_csv(root / "repeated_comparison_summary.csv")
                     sweep = pd.read_csv(root / "repeated_topic_count_metrics.csv")
                     associations = pd.read_csv(root / "repeated_topic_associations.csv")
@@ -549,6 +567,55 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 download.assert_not_called()
             self.assertEqual(workbook.read_bytes(), b"keep")
 
+    def test_single_run_archive_includes_only_its_results(self):
+        from real_reviews import export_results_archive
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "results_electronics"
+            matched = root / "matched_7"
+            matched.mkdir(parents=True)
+            (root / "experiment_results.xlsx").write_bytes(b"workbook")
+            (root / "analysis_cohort.csv").write_bytes(b"cohort")
+            (root / "repeated_comparison_summary.csv").write_bytes(b"stale")
+            (matched / "report.txt").write_bytes(b"matched report")
+            (root / "matched_9").mkdir()
+            (root / "matched_9" / "report.txt").write_bytes(b"stale")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                archive = export_results_archive(root, [root], 7)
+            self.assertIn(str(archive.resolve()), stdout.getvalue())
+            with ZipFile(archive) as zipped:
+                self.assertEqual(set(zipped.namelist()), {
+                    "experiment_results.xlsx", "analysis_cohort.csv", "matched_7/report.txt"
+                })
+                self.assertEqual(zipped.read("matched_7/report.txt"), b"matched report")
+            with self.assertRaises(FileExistsError):
+                export_results_archive(root, [root], 7)
+            self.assertEqual(sorted(root.glob("*.zip")), [archive])
+
+    def test_existing_results_archive_is_not_overwritten(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            output = Path("results_electronics")
+            output.mkdir()
+            archive = output / "all_results.zip"
+            archive.write_bytes(b"keep")
+            with patch("kagglehub.dataset_download") as download, \
+                    patch("sys.argv", ["real_reviews.py"]):
+                with self.assertRaisesRegex(FileExistsError, "all_results.zip"):
+                    runpy.run_path(script, run_name="__main__")
+                download.assert_not_called()
+            self.assertEqual(archive.read_bytes(), b"keep")
+
+    def test_archive_failure_does_not_leave_partial_file(self):
+        from real_reviews import export_results_archive
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "experiment_results.xlsx").write_bytes(b"workbook")
+            with patch("real_reviews.ZipFile.write", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    export_results_archive(root, [root], None)
+            self.assertEqual(list(root.glob("*.zip")), [])
+
     def test_failed_repeat_does_not_export_complete_looking_tables(self):
         script = str(Path(__file__).with_name("real_reviews.py"))
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory), \
@@ -562,6 +629,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "run failed"):
                 runpy.run_path(script, run_name="__main__")
             self.assertFalse(Path("results_electronics/repeated_comparison_summary.csv").exists())
+            self.assertFalse(Path("results_electronics/all_results.zip").exists())
 
 
 if __name__ == "__main__":

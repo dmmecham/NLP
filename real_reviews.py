@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import kagglehub
 import pandas as pd
@@ -158,6 +159,47 @@ def export_results_spreadsheet(output_dir, run_dirs, matched_count):
     print(f"Saved {output}")
 
 
+def export_results_archive(output_dir, run_dirs, matched_count):
+    """Package the current run outputs and consolidated tables in one archive."""
+    output = output_dir / "all_results.zip"
+    if output.exists():
+        raise FileExistsError(f"Results archive already exists: {output}")
+    if len(run_dirs) == 1 and run_dirs[0] == output_dir:
+        paths = [path for path in output_dir.iterdir()
+                 if path.is_file() and not path.name.startswith("repeated_")]
+        if matched_count is not None:
+            matched_dir = output_dir / f"matched_{matched_count}"
+            if not matched_dir.is_dir() or matched_dir.is_symlink():
+                raise ValueError(f"Matched results directory is missing or is a symbolic link: {matched_dir}")
+            paths.extend(matched_dir.rglob("*"))
+    else:
+        paths = []
+        for directory in run_dirs:
+            if not directory.is_dir() or directory.is_symlink():
+                raise ValueError(f"Run directory is missing or is a symbolic link: {directory}")
+            paths.extend(directory.rglob("*"))
+        paths.extend(output_dir / name for name in (
+            "experiment_results.xlsx", "repeated_comparison_summary.csv",
+            "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv",
+        ))
+
+    with NamedTemporaryFile(dir=output_dir, suffix=".zip", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with ZipFile(temporary_path, "w", compression=ZIP_DEFLATED) as archive:
+            for path in sorted(paths):
+                if path.is_symlink():
+                    raise ValueError(f"Cannot archive symbolic link: {path}")
+                if path.is_dir():
+                    continue
+                archive.write(path, arcname=path.relative_to(output_dir))
+        os.link(temporary_path, output)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    print(f"\nAll results archive: {output.resolve()}")
+    return output
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=positive_integer, default=1,
@@ -192,6 +234,9 @@ def main(argv=None):
     workbook = output_dir / "experiment_results.xlsx"
     if workbook.exists():
         raise FileExistsError(f"Experiment workbook already exists: {workbook}")
+    archive = output_dir / "all_results.zip"
+    if archive.exists():
+        raise FileExistsError(f"Results archive already exists: {archive}")
 
     print("Fetching Amazon Electronics reviews from Kaggle...")
     reviews_path = kagglehub.dataset_download(
@@ -224,6 +269,7 @@ def main(argv=None):
     if args.runs > 1:
         export_repeated_results(output_dir, run_dirs, matched_count)
     export_results_spreadsheet(output_dir, run_dirs, matched_count)
+    export_results_archive(output_dir, run_dirs, matched_count)
 
 
 if __name__ == "__main__":

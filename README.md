@@ -161,6 +161,21 @@ researchers before blinded evaluation. Existing workbooks are not overwritten.
 Missing numerical results appear as blank cells; inspect the original CSV
 audits for excluded terms and invalid scores. The CSV files remain available.
 
+After all runs succeed, the script creates `results_electronics/all_results.zip`
+and prints its full path. Download that single archive from Colab; it contains
+the spreadsheet, combined tables, and each run's CSVs, figures, manifests,
+matched results, and human-evaluation files. For example:
+
+```python
+from google.colab import files
+files.download("results_electronics/all_results.zip")
+```
+
+The archive includes the human blinding key and unblinded results. Do not share
+it with researchers before their blinded assessments are complete. Existing
+archives are not overwritten. Use a fresh results directory to avoid including
+unrelated existing root-level files in a single-run archive.
+
 Each run uses a different, reproducible sampling seed: 42, 43, 44, and so on.
 Use `--base-seed 123` to change the starting seed; the earlier
 `--sampling-seed` option remains an alias. For example, three runs then use
