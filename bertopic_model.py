@@ -15,9 +15,12 @@ from sklearn.feature_extraction.text import CountVectorizer
 from umap import UMAP
 from evaluation import SharedCoherenceCorpus
 import logging
+import os
+import re
 
 logging.basicConfig(level=logging.WARNING)
 
+DEFAULT_EMBEDDING_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 
 class BERTopicModel:
     """BERTopic neural topic model using transformer embeddings."""
@@ -26,7 +29,8 @@ class BERTopicModel:
         self,
         embedding_model: str = "all-MiniLM-L6-v2",
         language: str = "english",
-        random_state: int = 42
+        random_state: int = 42,
+        embedding_revision: str = None,
     ):
         """
         Initialize BERTopic model.
@@ -36,6 +40,11 @@ class BERTopicModel:
             language: Language for stopword removal.
         """
         self.embedding_model_name = embedding_model
+        self.embedding_revision = (embedding_revision if embedding_revision is not None
+                                   else os.environ.get("NLP_EMBEDDING_REVISION",
+                                                       DEFAULT_EMBEDDING_REVISION))
+        if not re.fullmatch(r"[0-9a-f]{40}", self.embedding_revision):
+            raise ValueError("Embedding revision must be a full lowercase 40-character commit SHA.")
         self.language = language
         self.random_state = random_state
         self.embeddings = None
@@ -49,7 +58,8 @@ class BERTopicModel:
             device = "cuda" if torch.cuda.is_available() else None
             self._sentence_model = SentenceTransformer(
                 self.embedding_model_name,
-                device=device
+                device=device,
+                revision=self.embedding_revision,
             )
             print(f"Sentence embedding device: {self._sentence_model.device}")
 

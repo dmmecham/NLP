@@ -110,11 +110,11 @@ Download errors are reported; the script never falls back to demo data.
 
 The script first runs the full 5, 7, 9, 11, 13, 15, 17, 19 topic-count
 sweep for both models, selects candidates using coherence, diversity and topic
-size, and runs the final analysis in `results_electronics/`. The automatic
+size, and runs the final analysis in the output directory. The automatic
 selection is exploratory, not proof of optimality. Review the metrics, audits,
 stability and human assessments before reporting conclusions. By default an
 additional matched seven-topic comparison is written to
-`results_electronics/matched_7/`; the independent analysis remains in the
+`matched_7/` under the output directory; the independent analysis remains in the
 root directory. Set `NLP_MATCHED_TOPIC_COUNT` to another swept count to change
 it. For example, to
 override the counts independently in Colab:
@@ -139,9 +139,12 @@ To repeat the complete real-review experiment, pass a positive integer:
 %run real_reviews.py --runs 3 --base-seed 123
 ```
 
-In a terminal, use `python real_reviews.py --runs 3`. The default is one run
-and retains the original `results_electronics/` layout. With multiple runs,
-each run has its own `results_electronics/run_001/`, `run_002/`, etc.,
+Set `NLP_OUTPUT_DIR` to place all artifacts outside the checkout, or pass
+`--output-dir` to override the environment variable. The default is
+`results_electronics` relative to the process working directory. Relative paths
+are resolved against that directory; `~` expands to the user's home directory.
+The default is one run and retains the original output layout. With multiple runs,
+each run has its own `run_001/`, `run_002/`, etc. under the output directory,
 including separate matched comparisons and human worksheets. Three combined
 tables are written after all runs succeed: `repeated_comparison_summary.csv`,
 `repeated_topic_count_metrics.csv`, and `repeated_topic_associations.csv`.
@@ -149,7 +152,17 @@ Their `run` column identifies the source run; topic IDs are not matched or
 averaged across runs. Existing repeated-run directories or tables are never
 overwritten.
 
-Every execution also creates `results_electronics/experiment_results.xlsx`.
+Repeated runs also export `repeated_statistical_summary.csv` (mean, sample
+standard deviation, minimum, maximum and available count),
+`repeated_paired_differences.csv` (BERTopic minus LDA),
+`repeated_metric_winners.csv` (counts of favored, tied and unavailable models),
+and `repeated_topic_count_frequencies.csv`. Higher is treated as favorable for
+coherence, diversity and stability, and fewer redundant pairs as favorable;
+topic sizes, rating means and other counts are descriptive only. These
+are descriptive sample-to-sample comparisons, not significance tests: sampled
+reviews can overlap. Within-run seed-pair stability is a different quantity.
+
+Every execution also creates `experiment_results.xlsx` under the output directory.
 Its filterable sheets contain run metadata, comparison metrics, model-by-topic
 count sweep metrics and sizes, selection results, seed-pair stability, topic
 associations (including confidence intervals), and topic descriptors. Each row
@@ -161,20 +174,38 @@ researchers before blinded evaluation. Existing workbooks are not overwritten.
 Missing numerical results appear as blank cells; inspect the original CSV
 audits for excluded terms and invalid scores. The CSV files remain available.
 
-After all runs succeed, the script creates `results_electronics/all_results.zip`
+After all runs succeed, the script creates `all_results.zip` in the output directory
 and prints its full path. Download that single archive from Colab; it contains
 the spreadsheet, combined tables, and each run's CSVs, figures, manifests,
 matched results, and human-evaluation files. For example:
 
 ```python
 from google.colab import files
-files.download("results_electronics/all_results.zip")
+files.download("/content/nlp-results/all_results.zip")
 ```
 
 The archive includes the human blinding key and unblinded results. Do not share
 it with researchers before their blinded assessments are complete. Existing
 archives are not overwritten. Use a fresh results directory to avoid including
 unrelated existing root-level files in a single-run archive.
+
+Recommended Colab layout: clone the checkout to `/content/abtmsa` and keep
+results outside it. Install or update dependencies after pulling the changes
+(`%pip install -r /content/abtmsa/requirements.txt`), then run from the checkout
+so relative paths resolve consistently:
+
+```python
+import os, subprocess, sys
+env = os.environ.copy()
+env["NLP_OUTPUT_DIR"] = "/content/nlp-results"
+subprocess.run(["git", "status", "--short"], cwd="/content/abtmsa", check=True)
+subprocess.run([sys.executable, "real_reviews.py", "--runs", "10"],
+               cwd="/content/abtmsa", env=env, check=True)
+subprocess.run(["git", "status", "--short"], cwd="/content/abtmsa", check=True)
+```
+
+Use a new empty output directory for each experiment; existing run directories,
+combined tables, workbook and archive are protected from overwrites.
 
 Each run uses a different, reproducible sampling seed: 42, 43, 44, and so on.
 Use `--base-seed 123` to change the starting seed; the earlier
@@ -302,12 +333,22 @@ text,rating
 - `*_rating_associations_human.csv`, `representative_negative_reviews_human.csv`,
   `COMPARISON_REPORT_HUMAN.txt` - Associations linked to human labels and reviews, without changing original results
 
-The experiment manifest records the commit, dirty-worktree flag and hashes of
-the analysis source files, the ordered review-sample hash, model settings,
-seeds and installed package versions. It records that the transformer revision
-is **not pinned**: a model name alone does not guarantee identical downloaded
-weights. Record and pin the resolved model revision externally for a
-publication-grade replication.
+The experiment manifest records the commit, overall and source-dirty flags,
+staged and unstaged tracked changes, untracked source, generated and ignored
+paths, source hashes, output directory, ordered cohort hash, dataset selection,
+seeds, model and preprocessing settings, and dependency versions. Git fields
+are null when metadata is unavailable. The content-based
+`experiment_configuration_sha256` covers scientific inputs and settings but
+excludes source and output locations.
+
+The existing `all-MiniLM-L6-v2` model is pinned to Hugging Face commit
+`1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. Set `NLP_EMBEDDING_REVISION`
+to another full 40-character commit SHA if needed; unavailable revisions fail
+explicitly. The revision is used for all stability runs and recorded in the
+manifest. Older unpinned runs may have used different weights; verify their
+actual revision before claiming exact numerical comparability. Library versions,
+GPU arithmetic, rating-balanced sampling and overlapping repeated samples can
+also affect reproducibility and interpretation.
 
 ### Evaluation protocol
 
@@ -387,8 +428,10 @@ For an existing run, the same check can be applied without retraining:
 import pandas as pd
 from evaluation import ModelEvaluator
 from sentiment_analysis import AspectSentimentAnalyzer
-lda = pd.read_csv("results_electronics/lda_topic_distribution.csv")
-bert = pd.read_csv("results_electronics/bertopic_topic_distribution.csv")
+from pathlib import Path
+run_dir = Path("/content/nlp-results/run_001")  # choose the desired run
+lda = pd.read_csv(run_dir / "lda_topic_distribution.csv")
+bert = pd.read_csv(run_dir / "bertopic_topic_distribution.csv")
 print("Shared-cohort mean:", ModelEvaluator.validate_rating_cohorts(lda, bert))
 for name, assignments in (("LDA", lda), ("BERTopic", bert)):
     stats = AspectSentimentAnalyzer.compute_aspect_sentiment_distribution(assignments)
@@ -434,10 +477,12 @@ For an existing sweep, compare policies without retraining:
 ```python
 import pandas as pd
 from evaluation import ModelEvaluator
+from pathlib import Path
+run_dir = Path("/content/nlp-results/run_001")  # choose the desired run
 ModelEvaluator.compare_topic_count_policies(
-    pd.read_csv("results_electronics/coherence_comparison.csv"),
+    pd.read_csv(run_dir / "coherence_comparison.csv"),
     mode="independent", min_topic_size=50  # Illustrative, not a validated cutoff
-).to_csv("results_electronics/topic_count_policy_comparison.csv", index=False)
+).to_csv(run_dir / "topic_count_policy_comparison.csv", index=False)
 ```
 
 Continuous size rewards can favor broad low-count solutions, but a synthetic

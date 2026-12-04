@@ -68,7 +68,8 @@ class BERTopicModelTest(unittest.TestCase):
         swapped = pd.DataFrame({"topic_0": [0, 0, 1, 1], "topic_1": [1, 1, 0, 0]})
         pipeline.lda_sentiment = {"topic_distribution": base}
         pipeline.bertopic_model = Mock(random_state=42, training_num_topics=2,
-                                       embedding_model_name="model", language="english")
+                                       embedding_model_name="model", language="english",
+                                       embedding_revision="a" * 40)
         pipeline.bertopic_model.model.topics_ = [0, 0, 1, 1]
         pipeline.bertopic_topics = {0: [("battery", 1)], 1: [("screen", 1)]}
         other_lda = Mock()
@@ -82,9 +83,11 @@ class BERTopicModelTest(unittest.TestCase):
         other_bert.get_topics.return_value = {1: [("battery", 1)], 0: [("screen", 1)]}
         with patch("pipeline.LDATopicModel", return_value=other_lda), patch(
             "pipeline.BERTopicModel", return_value=other_bert
-        ):
+        ) as constructor:
             result = pipeline.measure_stability(seeds=(42, 43))
             second = pipeline.measure_stability(seeds=(42, 43))
+        constructor.assert_called_once_with(embedding_model="model", language="english",
+                                            random_state=43, embedding_revision="a" * 40)
         self.assertTrue((result["matched_jaccard"] == 1).all())
         self.assertTrue((result["assignment_ari"] == 1).all())
         pd.testing.assert_frame_equal(result, second)
@@ -331,7 +334,8 @@ class BERTopicModelTest(unittest.TestCase):
                     model.train(TEXTS, num_topics=2)
 
                 constructor.assert_called_once_with(
-                    "all-MiniLM-L6-v2", device=expected_device
+                    "all-MiniLM-L6-v2", device=expected_device,
+                    revision=model.embedding_revision
                 )
                 sentence_model.encode.assert_called_once_with(
                     TEXTS, show_progress_bar=True

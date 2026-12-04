@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import json
 import hashlib
+import os
 import platform
 import subprocess
 from importlib import metadata
@@ -37,6 +38,81 @@ class PreparedReviews:
     dataset_manifest: dict
     stop_words: FrozenSet[str]
     input_configuration: Tuple[Optional[str], bool, Optional[int], Optional[int]]
+
+
+def git_provenance(root, output_dir):
+    """Report Git status without concealing tracked changes or modifying the index."""
+    commit = None
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=root, check=True,
+            capture_output=True, text=True
+        ).stdout.strip()
+        raw = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=normal",
+             "--ignored=matching"], cwd=root, check=True, capture_output=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return {"git_commit": commit, "git_worktree_dirty": None, "git_source_dirty": None,
+                "git_status": {"available": False, "error": str(exc)}}
+    try:
+        output_relative = Path(output_dir).resolve().relative_to(Path(root).resolve()).as_posix()
+    except ValueError:
+        output_relative = None
+    groups = {"staged": [], "tracked_unstaged": [], "untracked_source": [],
+              "generated_artifacts": [], "ignored": [], "ignored_generated_artifacts": []}
+    entries = iter(raw.split(b"\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        code = entry[:2].decode("ascii")
+        path = os.fsdecode(entry[3:])
+        if code == "!!":
+            groups["ignored"].append(path)
+            if (path.startswith(("results/", "results_", "__pycache__/", "htmlcov/",
+                                 ".pytest_cache/", ".mypy_cache/", ".ruff_cache/"))
+                    or (output_relative and (path.rstrip("/") == output_relative
+                                             or path.startswith(output_relative + "/")))):
+                groups["ignored_generated_artifacts"].append(path)
+        elif code == "??":
+            if output_relative and (path.rstrip("/") == output_relative
+                                    or path.startswith(output_relative + "/")):
+                groups["generated_artifacts"].append(path)
+            else:
+                groups["untracked_source"].append(path)
+        else:
+            if code[0] != " ":
+                groups["staged"].append(path)
+            if code[1] != " ":
+                groups["tracked_unstaged"].append(path)
+            if "R" in code or "C" in code:
+                next(entries)
+    source_dirty = bool(groups["staged"] or groups["tracked_unstaged"] or groups["untracked_source"])
+    return {
+        "git_commit": commit,
+        "git_worktree_dirty": bool(source_dirty or groups["generated_artifacts"]),
+        "git_source_dirty": source_dirty,
+        "git_status": {"available": True, **groups},
+    }
+
+
+def experiment_configuration_id(manifest):
+    """Hash scientific inputs and settings, excluding filesystem output locations."""
+    identity = {
+        "source_sha256": manifest["source_sha256"],
+        "python": manifest["python"], "dependencies": manifest["dependencies"],
+        "dataset": {key: value for key, value in manifest["dataset"].items()
+                    if key != "source"},
+        "analysis_cohort": manifest["analysis_cohort"],
+        "ordered_sample_sha256": manifest["ordered_sample_sha256"],
+        "preprocessing": manifest["preprocessing"],
+        "selection": {key: value for key, value in manifest["selection"].items()
+                      if key != "metric_comparison"},
+        "models": manifest["models"], "evaluation": manifest["evaluation"],
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 class AspectSentimentPipeline:
@@ -285,7 +361,8 @@ class AspectSentimentPipeline:
         self._bertopic_candidate_evaluations = {}
         self._bertopic_candidate_signature = (
             tuple(texts), self.bertopic_model.random_state,
-            self.bertopic_model.embedding_model_name, self.bertopic_model.language
+            self.bertopic_model.embedding_model_name, self.bertopic_model.embedding_revision,
+            self.bertopic_model.language
         )
 
         for count in valid_topic_counts:
@@ -443,7 +520,8 @@ class AspectSentimentPipeline:
         texts = self.df["text_cleaned"].tolist()
 
         signature = (tuple(texts), self.bertopic_model.random_state,
-                     self.bertopic_model.embedding_model_name, self.bertopic_model.language)
+                     self.bertopic_model.embedding_model_name, self.bertopic_model.embedding_revision,
+                     self.bertopic_model.language)
         reused_candidate = (num_topics in self._bertopic_candidates
                 and self._sweep_evaluation_corpus is self.evaluation_corpus
                 and self._bertopic_candidate_signature == signature)
@@ -888,14 +966,7 @@ class AspectSentimentPipeline:
     def save_experiment_manifest(self):
         """Record the input identity and the actual configuration of this run."""
         root = Path(__file__).resolve().parent
-        commit = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=root, check=True,
-            capture_output=True, text=True
-        ).stdout.strip()
-        dirty = bool(subprocess.run(
-            ["git", "status", "--porcelain"], cwd=root, check=True,
-            capture_output=True, text=True
-        ).stdout.strip())
+        provenance = git_provenance(root, getattr(self, "experiment_output_dir", self.output_dir))
         packages = ("numpy", "pandas", "scikit-learn", "scipy", "gensim", "nltk",
                     "bertopic", "sentence-transformers", "umap-learn", "torch",
                     "transformers", "kagglehub", "matplotlib", "seaborn", "openpyxl")
@@ -909,7 +980,8 @@ class AspectSentimentPipeline:
             orient="records", force_ascii=False
         ).encode("utf-8")
         manifest = {
-            "git_commit": commit, "git_worktree_dirty": dirty,
+            **provenance,
+            "output_directory": str(self.output_dir.resolve()),
             "source_sha256": {
                 name: hashlib.sha256((root / name).read_bytes()).hexdigest()
                 for name in ("pipeline.py", "data_loader.py", "preprocessing.py",
@@ -940,7 +1012,7 @@ class AspectSentimentPipeline:
                 "bertopic": {"num_topics_requested": self.bertopic_model.training_num_topics,
                              "random_state": self.bertopic_model.random_state,
                              "embedding_model": self.bertopic_model.embedding_model_name,
-                             "embedding_revision": "not pinned",
+                             "embedding_revision": self.bertopic_model.embedding_revision,
                              "embedding_device": str(self.bertopic_model._sentence_model.device),
                              "language": self.bertopic_model.language,
                              "umap": {
@@ -959,6 +1031,7 @@ class AspectSentimentPipeline:
                            "negative_rating_max": 2,
                            "human_evaluation_status": "awaiting_independent_assessments"},
         }
+        manifest["experiment_configuration_sha256"] = experiment_configuration_id(manifest)
         with (self.output_dir / "experiment_manifest.json").open("w", encoding="utf-8") as file:
             json.dump(manifest, file, indent=2)
 
@@ -999,7 +1072,7 @@ class AspectSentimentPipeline:
                 cache[lda_key] = (runs["lda"][seed], assignments["lda"][seed])
             bert_key = ("bertopic", seed, self.bertopic_model.training_num_topics,
                         id(self.evaluation_corpus), self.bertopic_model.embedding_model_name,
-                        self.bertopic_model.language)
+                        self.bertopic_model.embedding_revision, self.bertopic_model.language)
             if bert_key in cache:
                 runs["bertopic"][seed], assignments["bertopic"][seed] = cache[bert_key]
                 continue
@@ -1010,6 +1083,7 @@ class AspectSentimentPipeline:
                 model = BERTopicModel(
                     embedding_model=self.bertopic_model.embedding_model_name,
                     language=self.bertopic_model.language, random_state=seed,
+                    embedding_revision=self.bertopic_model.embedding_revision,
                 )
                 model.embeddings = self.bertopic_model.embeddings
                 model.embedding_texts = self.bertopic_model.embedding_texts

@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import kagglehub
+import numpy as np
 import pandas as pd
 
 from pipeline import AspectSentimentPipeline
@@ -76,6 +77,86 @@ def export_repeated_results(output_dir, run_dirs, matched_count):
     ):
         pd.concat(frames, ignore_index=True).to_csv(output_dir / filename, index=False)
         print(f"Saved {output_dir / filename}")
+    export_statistical_summary(output_dir, run_dirs, matched_count)
+
+
+def export_statistical_summary(output_dir, run_dirs, matched_count):
+    """Summarize paired run metrics, not individual topic identifiers."""
+    frames = []
+    for run_number, directory in enumerate(run_dirs, 1):
+        comparisons = [(directory, "primary")]
+        if matched_count is not None:
+            comparisons.append((directory / f"matched_{matched_count}", "matched"))
+        for path, scope in comparisons:
+            frame = pd.read_csv(path / "comparison_summary.csv")
+            frame.insert(0, "comparison_scope", scope)
+            frame.insert(0, "run", run_number)
+            frames.append(frame)
+    data = pd.concat(frames, ignore_index=True)
+    metrics = [name for name in (
+        "coherence", "descriptor_diversity", "word_diversity",
+        "mean_matched_jaccard", "mean_assignment_ari", "min_topic_size", "max_topic_size",
+        "topic_count", "descriptor_count", "redundant_pairs", "analyzed_review_count",
+        "excluded_empty_lda_bow", "unweighted_topic_mean_rating",
+        "review_weighted_mean_rating", "review_count",
+    ) if name in data]
+    directions = {name: 1 for name in ("coherence", "descriptor_diversity", "word_diversity",
+                                        "mean_matched_jaccard", "mean_assignment_ari")}
+    directions["redundant_pairs"] = -1
+    summary, pairs, frequencies = [], [], []
+    for scope, group in data.groupby("comparison_scope", sort=False):
+        modes = group["comparison_mode"].dropna().unique()
+        if len(modes) != 1 or group["comparison_mode"].isna().any():
+            raise ValueError(f"Inconsistent comparison mode for {scope}.")
+        mode = modes[0]
+        if "cohort_sha256" in group:
+            for run, rows in group.groupby("run"):
+                if rows["cohort_sha256"].isna().any() or rows["cohort_sha256"].nunique() != 1:
+                    raise ValueError(f"Models in {scope} run {run} do not share an identified cohort.")
+        for model, subset in group.groupby("model", sort=False):
+            for metric in metrics:
+                values = pd.to_numeric(subset[metric], errors="raise").replace([np.inf, -np.inf], np.nan).dropna()
+                summary.append({"comparison_scope": scope, "comparison_mode": mode,
+                                "model": model, "metric": metric,
+                                "n": len(values), "mean": values.mean(), "sample_std": values.std(ddof=1),
+                                "min": values.min(), "max": values.max()})
+            for count, frequency in subset["topic_count"].value_counts().sort_index().items():
+                frequencies.append({"comparison_scope": scope, "comparison_mode": mode, "model": model,
+                                    "topic_count": count, "runs": int(frequency)})
+        if group.duplicated(["run", "model"]).any():
+            raise ValueError(f"Duplicate model comparison for {scope}.")
+        for metric in metrics:
+            pivot = group.pivot(index="run", columns="model", values=metric)
+            if not {"lda", "bertopic"}.issubset(pivot.columns):
+                raise ValueError(f"Both models are required for {scope}.")
+            for run, row in pivot.iterrows():
+                lda, bert = row["lda"], row["bertopic"]
+                difference = bert - lda if pd.notna(bert) and pd.notna(lda) else np.nan
+                if not np.isfinite(difference):
+                    difference = np.nan
+                direction = directions.get(metric)
+                winner = ("unavailable" if pd.isna(difference) else "not_ranked" if direction is None else
+                          "bertopic" if difference * direction > 0 else
+                          "lda" if difference * direction < 0 else "tie")
+                pairs.append({"comparison_scope": scope, "comparison_mode": mode, "run": run, "metric": metric,
+                              "lda": lda, "bertopic": bert, "bertopic_minus_lda": difference,
+                              "favored_model": winner})
+    paired = pd.DataFrame(pairs, columns=["comparison_scope", "comparison_mode", "run", "metric", "lda",
+                                          "bertopic", "bertopic_minus_lda", "favored_model"])
+    winners = pd.DataFrame([
+        {"comparison_scope": scope, "comparison_mode": mode, "metric": metric, "favored_model": winner,
+         "runs": int((group["favored_model"] == winner).sum())}
+        for (scope, mode, metric), group in paired.groupby(
+            ["comparison_scope", "comparison_mode", "metric"], sort=False)
+        for winner in ("lda", "bertopic", "tie", "unavailable", "not_ranked")
+    ], columns=["comparison_scope", "comparison_mode", "metric", "favored_model", "runs"])
+    for name, frame in (
+        ("repeated_statistical_summary.csv", pd.DataFrame(summary)),
+        ("repeated_paired_differences.csv", paired),
+        ("repeated_metric_winners.csv", winners),
+        ("repeated_topic_count_frequencies.csv", pd.DataFrame(frequencies)),
+    ):
+        frame.to_csv(output_dir / name, index=False)
 
 
 def export_results_spreadsheet(output_dir, run_dirs, matched_count):
@@ -139,6 +220,15 @@ def export_results_spreadsheet(output_dir, run_dirs, matched_count):
                 frame.insert(0, "comparison_scope", scope)
                 add("associations", frame, run_number, seed)
 
+    if len(run_dirs) > 1:
+        for sheet, filename in (
+            ("statistics", "repeated_statistical_summary.csv"),
+            ("paired_differences", "repeated_paired_differences.csv"),
+            ("metric_winners", "repeated_metric_winners.csv"),
+            ("count_frequencies", "repeated_topic_count_frequencies.csv"),
+        ):
+            tables[sheet] = [pd.read_csv(output_dir / filename)]
+
     output = output_dir / "experiment_results.xlsx"
     with NamedTemporaryFile(dir=output_dir, suffix=".xlsx", delete=False) as temporary:
         temporary_path = Path(temporary.name)
@@ -181,6 +271,8 @@ def export_results_archive(output_dir, run_dirs, matched_count):
         paths.extend(output_dir / name for name in (
             "experiment_results.xlsx", "repeated_comparison_summary.csv",
             "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv",
+            "repeated_statistical_summary.csv", "repeated_paired_differences.csv",
+            "repeated_metric_winners.csv", "repeated_topic_count_frequencies.csv",
         ))
 
     with NamedTemporaryFile(dir=output_dir, suffix=".zip", delete=False) as temporary:
@@ -206,6 +298,7 @@ def main(argv=None):
                         help="number of complete real-review experiments (default: 1)")
     parser.add_argument("--base-seed", "--sampling-seed", dest="sampling_seed", type=int, default=42,
                         help="starting sampling seed (default: 42); model seeds remain fixed")
+    parser.add_argument("--output-dir", help="results directory (overrides NLP_OUTPUT_DIR)")
     args = parser.parse_args(argv)
 
     shared = selected_count("NLP_FINAL_TOPIC_COUNT")
@@ -218,7 +311,17 @@ def main(argv=None):
     if matched_count is None and mode == "independent":
         matched_count = 7
 
-    output_dir = Path("results_electronics")
+    output_value = args.output_dir if args.output_dir is not None else os.environ.get(
+        "NLP_OUTPUT_DIR", "results_electronics"
+    )
+    if not output_value or not output_value.strip():
+        raise ValueError("Output directory must not be empty.")
+    output_dir = Path(output_value).expanduser().resolve()
+    existing_parent = output_dir
+    while not existing_parent.exists() and existing_parent != existing_parent.parent:
+        existing_parent = existing_parent.parent
+    if not existing_parent.is_dir():
+        raise NotADirectoryError(f"Output directory parent is not a directory: {existing_parent}")
     run_dirs = ([output_dir] if args.runs == 1 else [
         output_dir / f"run_{run_number:03d}" for run_number in range(1, args.runs + 1)
     ])
@@ -227,6 +330,10 @@ def main(argv=None):
             output_dir / "repeated_comparison_summary.csv",
             output_dir / "repeated_topic_count_metrics.csv",
             output_dir / "repeated_topic_associations.csv",
+            output_dir / "repeated_statistical_summary.csv",
+            output_dir / "repeated_paired_differences.csv",
+            output_dir / "repeated_metric_winners.csv",
+            output_dir / "repeated_topic_count_frequencies.csv",
         ]
         existing = [path for path in [*run_dirs, *output_files] if path.exists()]
         if existing:
@@ -246,6 +353,7 @@ def main(argv=None):
     print(f"Review data: {reviews_path}")
 
     pipeline = AspectSentimentPipeline(output_dir=str(output_dir))
+    pipeline.experiment_output_dir = output_dir
     print("Scanning reviews and preparing seeded samples...")
     samples = pipeline.prepare_sampled_reviews(
         reviews_path, sample_per_rating=1000,
@@ -259,6 +367,7 @@ def main(argv=None):
             print(f"\nRunning experiment {run_number} of {args.runs}...")
         if run_number > 1:
             pipeline = AspectSentimentPipeline(output_dir=str(directory))
+            pipeline.experiment_output_dir = output_dir
         options = dict(
             filepath=reviews_path, use_demo=False, num_topics=shared,
             lda_num_topics=lda_count, bertopic_num_topics=bertopic_count,

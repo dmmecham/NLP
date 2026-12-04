@@ -4,6 +4,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -306,7 +307,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
             path="amazon_reviews_us_Electronics_v1_00.tsv",
         )
         pipeline = pipeline_class.return_value
-        pipeline_class.assert_called_once_with(output_dir="results_electronics")
+        pipeline_class.assert_called_once_with(output_dir=str(Path("results_electronics").resolve()))
         pipeline.prepare_sampled_reviews.assert_called_once_with(
             "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(42, 43)
         )
@@ -352,7 +353,7 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 contextlib.redirect_stdout(None):
             pipeline_class.return_value.prepare_sampled_reviews.return_value = [object()]
             self.run_script_without_spreadsheet()
-        pipeline_class.assert_called_once_with(output_dir="results_electronics")
+        pipeline_class.assert_called_once_with(output_dir=str(Path("results_electronics").resolve()))
         pipeline_class.return_value.run_full_pipeline.assert_called_once()
 
     def test_download_errors_stop_real_reviews_script(self):
@@ -379,10 +380,19 @@ class PipelineDataSelectionTest(unittest.TestCase):
         script = str(Path(__file__).with_name("real_reviews.py"))
         for mode in ("independent", "matched"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                checkout = Path(directory) / "checkout"
+                checkout.mkdir()
+                subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+                subprocess.run(["git", "-C", str(checkout), "config", "user.email", "test@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(checkout), "config", "user.name", "Test"], check=True)
+                (checkout / "source.py").write_text("source\n")
+                subprocess.run(["git", "-C", str(checkout), "add", "source.py"], check=True)
+                subprocess.run(["git", "-C", str(checkout), "commit", "-qm", "test"], check=True)
+                output_dir = Path(directory) / "nlp-results"
                 calls = []
                 instances = []
                 run_options = []
-                prepared = [object(), object(), object()]
+                prepared = [object() for _ in range(10)]
 
                 def create_pipeline(output_dir):
                     target = Path(output_dir)
@@ -460,23 +470,25 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     return instance
 
                 output = io.StringIO()
-                with contextlib.chdir(directory), patch.dict(
-                    os.environ, {"NLP_TOPIC_SELECTION_MODE": mode}, clear=True
+                with contextlib.chdir(checkout), patch.dict(
+                    os.environ, {"NLP_TOPIC_SELECTION_MODE": mode, "NLP_OUTPUT_DIR": str(output_dir)}, clear=True
                 ), patch("pipeline.AspectSentimentPipeline", side_effect=create_pipeline), \
                         patch("kagglehub.dataset_download", return_value="/cache/reviews.tsv") as download, \
-                        patch("sys.argv", ["real_reviews.py", "--runs", "3", "--base-seed", "123"]), \
+                        patch("sys.argv", ["real_reviews.py", "--runs", "10", "--base-seed", "123"]), \
                         contextlib.redirect_stdout(output):
                     runpy.run_path(script, run_name="__main__")
-                    root = Path("results_electronics")
+                    root = output_dir
                     archive = root / "all_results.zip"
                     self.assertIn(f"All results archive: {archive.resolve()}", output.getvalue())
                     expected_files = {
                         path.relative_to(root).as_posix()
-                        for run_index in range(1, 4)
+                        for run_index in range(1, 11)
                         for path in (root / f"run_{run_index:03d}").rglob("*")
                         if path.is_file()
                     } | {"experiment_results.xlsx", "repeated_comparison_summary.csv",
-                         "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv"}
+                         "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv",
+                         "repeated_statistical_summary.csv", "repeated_paired_differences.csv",
+                         "repeated_metric_winners.csv", "repeated_topic_count_frequencies.csv"}
                     with ZipFile(archive) as zipped:
                         self.assertEqual(set(zipped.namelist()), expected_files)
                         for name in expected_files:
@@ -484,15 +496,15 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     summary = pd.read_csv(root / "repeated_comparison_summary.csv")
                     sweep = pd.read_csv(root / "repeated_topic_count_metrics.csv")
                     associations = pd.read_csv(root / "repeated_topic_associations.csv")
-                    self.assertEqual(set(summary["run"]), {1, 2, 3})
-                    self.assertEqual(len(summary), 12 if mode == "independent" else 6)
-                    self.assertEqual(sweep["run"].tolist(), [1, 1, 2, 2, 3, 3])
-                    self.assertEqual(set(associations["run"]), {1, 2, 3})
+                    self.assertEqual(set(summary["run"]), set(range(1, 11)))
+                    self.assertEqual(len(summary), 40 if mode == "independent" else 20)
+                    self.assertEqual(sweep["run"].tolist(), [i for i in range(1, 11) for _ in range(2)])
+                    self.assertEqual(set(associations["run"]), set(range(1, 11)))
                     self.assertEqual(set(associations["comparison_mode"]),
                                      {"independent", "matched"} if mode == "independent" else {"matched"})
-                    self.assertEqual(calls, [root, root / "run_002", root / "run_003"])
+                    self.assertEqual(calls, [root] + [root / f"run_{i:03d}" for i in range(2, 11)])
                     instances[0].prepare_sampled_reviews.assert_called_once_with(
-                        "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 126)
+                        "/cache/reviews.tsv", sample_per_rating=1000, random_states=range(123, 133)
                     )
                     for index, options in enumerate(run_options):
                         self.assertIs(options["prepared_data"], prepared[index])
@@ -502,19 +514,20 @@ class PipelineDataSelectionTest(unittest.TestCase):
                         self.assertEqual(set(file.sheet_names), {
                             "runs", "comparison", "sweep", "sweep_sizes", "selection",
                             "stability", "associations", "topics",
+                            "statistics", "paired_differences", "metric_winners", "count_frequencies",
                         })
                         comparisons = pd.read_excel(file, sheet_name="comparison")
                         self.assertEqual(set(comparisons["comparison_scope"]),
                                          {"primary", "matched"} if mode == "independent" else {"primary"})
-                        self.assertEqual(comparisons["sampling_seed"].tolist(),
-                                         [123] * (4 if mode == "independent" else 2)
-                                         + [124] * (4 if mode == "independent" else 2)
-                                         + [125] * (4 if mode == "independent" else 2))
+                        self.assertEqual(comparisons["sampling_seed"].tolist(), [
+                            seed for seed in range(123, 133)
+                            for _ in range(4 if mode == "independent" else 2)
+                        ])
                         tidy = pd.read_excel(file, sheet_name="sweep")
                         self.assertEqual(set(tidy["model"]), {"lda", "bertopic"})
-                        self.assertEqual(len(tidy), 12)
+                        self.assertEqual(len(tidy), 40)
                         association = pd.read_excel(file, sheet_name="associations")
-                        self.assertEqual(set(association["run"]), {1, 2, 3})
+                        self.assertEqual(set(association["run"]), set(range(1, 11)))
                         self.assertTrue((association["difference_ci_lower"] == .01).all())
                         stability = pd.read_excel(file, sheet_name="stability")
                         self.assertEqual(set(stability["comparison_mode"]),
@@ -539,6 +552,10 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     )
                     self.assertEqual(set(single_comparisons["run"]), {1})
                     self.assertEqual(set(single_comparisons["sampling_seed"]), {123})
+                    self.assertFalse((checkout / "results_electronics").exists())
+                    self.assertEqual(subprocess.check_output(
+                        ["git", "-C", str(checkout), "status", "--porcelain"], text=True
+                    ), "")
 
     def test_repeated_runs_do_not_overwrite_existing_outputs(self):
         script = str(Path(__file__).with_name("real_reviews.py"))
