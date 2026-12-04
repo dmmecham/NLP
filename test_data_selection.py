@@ -19,6 +19,24 @@ from lda_model import LDATopicModel
 
 
 class PipelineDataSelectionTest(unittest.TestCase):
+    def test_population_hash_records_all_valid_records_without_changing_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reviews.csv"
+            rows = [{"text": f"review {index}", "rating": 1} for index in range(20)]
+            pd.DataFrame(rows).to_csv(path, index=False)
+            samples = AmazonReviewsDataLoader.sample_complete_file_many(
+                path, samples_per_rating=1, random_states=(42, 43), chunksize=3)
+            first_hash = samples[0][1]["valid_unique_population_sha256"]
+            self.assertEqual(first_hash, samples[1][1]["valid_unique_population_sha256"])
+            selected = set(samples[0][1]["review_ids"] + samples[1][1]["review_ids"])
+            unsampled = next(row for row in rows if hashlib.sha256(
+                f"1\0{row['text']}".encode()).hexdigest() not in selected)
+            unsampled["text"] = "changed unsampled review"
+            pd.DataFrame(rows).to_csv(path, index=False)
+            changed = AmazonReviewsDataLoader.sample_complete_file_many(
+                path, samples_per_rating=1, random_states=(42, 43), chunksize=3)
+            self.assertNotEqual(first_hash, changed[0][1]["valid_unique_population_sha256"])
+
     @staticmethod
     def run_script_without_spreadsheet():
         module = runpy.run_path(str(Path(__file__).with_name("real_reviews.py")))
@@ -403,9 +421,12 @@ class PipelineDataSelectionTest(unittest.TestCase):
                     instance.prepare_sampled_reviews.return_value = prepared
 
                     def run_full_pipeline(**kwargs):
+                        from real_reviews import COMMON_ARTIFACTS, PRIMARY_ARTIFACTS
                         target = instance.output_dir
                         run_options.append(kwargs)
                         target.mkdir(parents=True, exist_ok=True)
+                        for name in PRIMARY_ARTIFACTS:
+                            (target / name).write_bytes(b"placeholder")
                         rows = pd.DataFrame([
                             {"model": model, "comparison_mode": mode, "topic_count": 5,
                              "coherence": -len(calls)}
@@ -436,6 +457,9 @@ class PipelineDataSelectionTest(unittest.TestCase):
 
                         def write_details(output, summary):
                             output.mkdir(parents=True, exist_ok=True)
+                            if output != target:
+                                for name in COMMON_ARTIFACTS:
+                                    (output / name).write_bytes(b"placeholder")
                             summary.to_csv(output / "comparison_summary.csv", index=False)
                             pd.DataFrame({
                                 "model": ["lda", "bertopic"], "seed_1": [42, 42],
@@ -585,15 +609,20 @@ class PipelineDataSelectionTest(unittest.TestCase):
             self.assertEqual(workbook.read_bytes(), b"keep")
 
     def test_single_run_archive_includes_only_its_results(self):
-        from real_reviews import export_results_archive
+        from real_reviews import COMMON_ARTIFACTS, PRIMARY_ARTIFACTS, export_results_archive
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "results_electronics"
             matched = root / "matched_7"
             matched.mkdir(parents=True)
+            for name in PRIMARY_ARTIFACTS | {
+                    "independent_matched_summary.csv", "independent_matched_associations.csv"}:
+                (root / name).write_bytes(b"primary")
+            for name in COMMON_ARTIFACTS:
+                (matched / name).write_bytes(b"matched")
             (root / "experiment_results.xlsx").write_bytes(b"workbook")
-            (root / "analysis_cohort.csv").write_bytes(b"cohort")
             (root / "repeated_comparison_summary.csv").write_bytes(b"stale")
-            (matched / "report.txt").write_bytes(b"matched report")
+            (root / "unrelated.txt").write_bytes(b"unrelated")
+            (matched / "unrelated.txt").write_bytes(b"unrelated")
             (root / "matched_9").mkdir()
             (root / "matched_9" / "report.txt").write_bytes(b"stale")
             stdout = io.StringIO()
@@ -601,10 +630,13 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 archive = export_results_archive(root, [root], 7)
             self.assertIn(str(archive.resolve()), stdout.getvalue())
             with ZipFile(archive) as zipped:
-                self.assertEqual(set(zipped.namelist()), {
-                    "experiment_results.xlsx", "analysis_cohort.csv", "matched_7/report.txt"
-                })
-                self.assertEqual(zipped.read("matched_7/report.txt"), b"matched report")
+                expected = PRIMARY_ARTIFACTS | {
+                    "experiment_results.xlsx", "independent_matched_summary.csv",
+                    "independent_matched_associations.csv",
+                } | {f"matched_7/{name}" for name in COMMON_ARTIFACTS}
+                self.assertEqual(set(zipped.namelist()), expected)
+                self.assertIsNone(zipped.testzip())
+                self.assertEqual(zipped.read("matched_7/COMPARISON_REPORT.txt"), b"matched")
             with self.assertRaises(FileExistsError):
                 export_results_archive(root, [root], 7)
             self.assertEqual(sorted(root.glob("*.zip")), [archive])
@@ -623,15 +655,67 @@ class PipelineDataSelectionTest(unittest.TestCase):
                 download.assert_not_called()
             self.assertEqual(archive.read_bytes(), b"keep")
 
+    def test_partial_single_run_results_are_not_overwritten(self):
+        script = str(Path(__file__).with_name("real_reviews.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / "comparison_summary.csv"
+            existing.write_bytes(b"keep")
+            with patch.dict(os.environ, {"NLP_OUTPUT_DIR": str(root)}, clear=True), \
+                    patch("kagglehub.dataset_download") as download, \
+                    patch("sys.argv", ["real_reviews.py"]):
+                with self.assertRaisesRegex(FileExistsError, "comparison_summary.csv"):
+                    runpy.run_path(script, run_name="__main__")
+                download.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"keep")
+
     def test_archive_failure_does_not_leave_partial_file(self):
-        from real_reviews import export_results_archive
+        from real_reviews import PRIMARY_ARTIFACTS, export_results_archive
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "experiment_results.xlsx").write_bytes(b"workbook")
-            with patch("real_reviews.ZipFile.write", side_effect=OSError("disk full")):
+            for name in PRIMARY_ARTIFACTS:
+                (root / name).write_bytes(b"result")
+            with patch("real_reviews.shutil.copyfileobj", side_effect=OSError("disk full")):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     export_results_archive(root, [root], None)
             self.assertEqual(list(root.glob("*.zip")), [])
+            with patch("real_reviews.ZipFile.testzip", return_value="analysis_cohort.csv"):
+                with self.assertRaisesRegex(ValueError, "corrupt artifact"):
+                    export_results_archive(root, [root], None)
+            self.assertEqual(list(root.glob("*.zip")), [])
+
+    def test_archive_rejects_missing_files_and_symlinks(self):
+        from real_reviews import COMMON_ARTIFACTS, PRIMARY_ARTIFACTS, export_results_archive
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "output"
+            root.mkdir()
+            (root / "experiment_results.xlsx").write_bytes(b"workbook")
+            for name in PRIMARY_ARTIFACTS:
+                (root / name).write_bytes(b"result")
+            artifact = root / "analysis_cohort.csv"
+            artifact.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "analysis_cohort.csv"):
+                export_results_archive(root, [root], None)
+            outside = Path(directory) / "outside"
+            outside.write_bytes(b"private")
+            artifact.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                export_results_archive(root, [root], None)
+            artifact.unlink()
+            artifact.write_bytes(b"result")
+            (root / "matched_7").symlink_to(Path(directory), target_is_directory=True)
+            for name in ("independent_matched_summary.csv", "independent_matched_associations.csv"):
+                (root / name).write_bytes(b"result")
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                export_results_archive(root, [root], 7)
+            (root / "matched_7").unlink()
+            (root / "matched_7").mkdir()
+            for name in COMMON_ARTIFACTS - {"experiment_manifest.json"}:
+                (root / "matched_7" / name).write_bytes(b"result")
+            with self.assertRaisesRegex(FileNotFoundError, "matched_7/experiment_manifest.json"):
+                export_results_archive(root, [root], 7)
+            self.assertFalse((root / "all_results.zip").exists())
 
     def test_failed_repeat_does_not_export_complete_looking_tables(self):
         script = str(Path(__file__).with_name("real_reviews.py"))

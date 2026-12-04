@@ -186,8 +186,9 @@ files.download("/content/nlp-results/all_results.zip")
 
 The archive includes the human blinding key and unblinded results. Do not share
 it with researchers before their blinded assessments are complete. Existing
-archives are not overwritten. Use a fresh results directory to avoid including
-unrelated existing root-level files in a single-run archive.
+archives are not overwritten. The archive uses an explicit artifact list and
+is published only after required files and ZIP integrity are verified; unrelated
+files and other run directories are excluded. Required symbolic links are rejected.
 
 Recommended Colab layout: clone the checkout to `/content/abtmsa` and keep
 results outside it. Install or update dependencies after pulling the changes
@@ -337,9 +338,15 @@ The experiment manifest records the commit, overall and source-dirty flags,
 staged and unstaged tracked changes, untracked source, generated and ignored
 paths, source hashes, output directory, ordered cohort hash, dataset selection,
 seeds, model and preprocessing settings, and dependency versions. Git fields
-are null when metadata is unavailable. The content-based
-`experiment_configuration_sha256` covers scientific inputs and settings but
-excludes source and output locations.
+are null when metadata is unavailable. `git_status.changes` records change types,
+index/worktree codes and both paths for renames and copies. The dataset manifest
+includes `valid_unique_population_sha256`, an order-independent fingerprint:
+SHA-256 of the unique valid review count and the sum of their 256-bit review IDs
+modulo 2^256. It is not a hash of raw file bytes, duplicates or unused columns.
+The version-2 content-based
+`experiment_configuration_sha256` includes the Git commit, dataset identity,
+code hashes and scientific inputs and settings, but excludes source and output
+locations. Version-2 identifiers cannot be compared directly with older hashes.
 
 The existing `all-MiniLM-L6-v2` model is pinned to Hugging Face commit
 `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. Set `NLP_EMBEDDING_REVISION`

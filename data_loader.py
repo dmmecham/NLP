@@ -67,6 +67,7 @@ class AmazonReviewsDataLoader:
         counts = dict(raw=0, missing_text=0, empty_text=0,
                       invalid_rating=0, duplicates=0, valid_unique=0)
         seen = set()
+        population_sum = 0
         candidates = [[] for _ in random_states]
         for chunk in pd.read_csv(path, usecols=lambda name: name.strip().lower() in aliases,
                                  chunksize=chunksize, **options):
@@ -94,6 +95,7 @@ class AmazonReviewsDataLoader:
                     counts["duplicates"] += 1
                     continue
                 seen.add(review_id)
+                population_sum = (population_sum + int(review_id, 16)) % (1 << 256)
                 counts["valid_unique"] += 1
                 valid.append((review_id, text, rating))
             if not valid:
@@ -125,6 +127,9 @@ class AmazonReviewsDataLoader:
                 "samples_per_rating": samples_per_rating,
                 "id_definition": "sha256 of integer rating, NUL, stripped text (UTF-8)",
                 "selection": "lowest sha256(seed, NUL, review_id) per rating",
+                "valid_unique_population_sha256": hashlib.sha256(
+                    len(seen).to_bytes(8, "big") + population_sum.to_bytes(32, "big")
+                ).hexdigest(),
                 "counts": {**counts, "final": len(result)},
                 "review_ids": [item[1] for item in selected],
             }

@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import io
 import os
 import shutil
@@ -99,6 +100,7 @@ class ReproducibilityTest(unittest.TestCase):
 
     def test_configuration_id_tracks_inputs_but_not_paths(self):
         manifest = {
+            "git_commit": "a" * 40,
             "source_sha256": {"pipeline.py": "source"}, "python": "3",
             "dependencies": {"gensim": "1"}, "dataset": {"source": "/a", "seed": 42},
             "analysis_cohort": {"analyzed_reviews": 2}, "ordered_sample_sha256": "sample",
@@ -112,13 +114,54 @@ class ReproducibilityTest(unittest.TestCase):
         relocated["output_directory"] = "/second"
         relocated["selection"]["metric_comparison"] = {"derived_score": 123}
         self.assertEqual(original, experiment_configuration_id(relocated))
-        for key in ("ordered_sample_sha256", "preprocessing", "models", "selection", "dependencies"):
+        for key in ("git_commit", "source_sha256", "dataset", "analysis_cohort",
+                    "ordered_sample_sha256", "preprocessing", "models", "selection",
+                    "evaluation", "dependencies"):
             changed = copy.deepcopy(manifest)
             if isinstance(changed[key], dict):
                 changed[key]["changed"] = True
             else:
                 changed[key] = "different"
             self.assertNotEqual(original, experiment_configuration_id(changed))
+        for section, key, value in (
+                ("dataset", "seed", 43), ("models", "bertopic", {"embedding_revision": "b" * 40}),
+                ("evaluation", "coherence", "different")):
+            changed = copy.deepcopy(manifest)
+            changed[section][key] = value
+            self.assertNotEqual(original, experiment_configuration_id(changed))
+
+    def test_git_status_preserves_rename_and_change_types(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
+                subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+            for name in ("old name.py", "deleted.py", "modified.py"):
+                (root / name).write_text(name)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "test"], check=True)
+            subprocess.run(["git", "-C", str(root), "mv", "old name.py", "new name.py"], check=True)
+            (root / "deleted.py").unlink()
+            (root / "modified.py").write_text("changed")
+            (root / "untracked.py").write_text("new")
+            provenance = git_provenance(root, root / "results")
+            self.assertTrue(provenance["git_source_dirty"])
+            changes = {item["path"]: item for item in provenance["git_status"]["changes"]}
+            self.assertEqual(changes["new name.py"]["original_path"], "old name.py")
+            self.assertEqual(changes["new name.py"]["index_status"], "R")
+            self.assertIn("renamed", changes["new name.py"]["change_types"])
+            self.assertIn("deleted", changes["deleted.py"]["change_types"])
+            self.assertIn("modified", changes["modified.py"]["change_types"])
+            self.assertIn("untracked", changes["untracked.py"]["change_types"])
+
+        commit = SimpleNamespace(stdout="a" * 40 + "\n")
+        status = SimpleNamespace(stdout=b"C  destination.py\0original.py\0")
+        with patch("pipeline.subprocess.run", side_effect=[commit, status]):
+            provenance = git_provenance(Path("."), Path("results"))
+        change = provenance["git_status"]["changes"][0]
+        self.assertEqual((change["path"], change["original_path"]), ("destination.py", "original.py"))
+        self.assertEqual(change["change_types"], ["copied"])
+        self.assertTrue(provenance["git_source_dirty"])
 
     def test_manifest_records_executed_revision_and_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -144,6 +187,7 @@ class ReproducibilityTest(unittest.TestCase):
             self.assertEqual(manifest["dataset"]["seed"], 91)
             self.assertEqual(manifest["output_directory"], directory)
             self.assertEqual(manifest["experiment_configuration_sha256"], experiment_configuration_id(manifest))
+            self.assertEqual(manifest["experiment_configuration_schema_version"], 2)
             self.assertEqual(len(manifest["ordered_sample_sha256"]), 64)
             self.assertIn("pipeline.py", manifest["source_sha256"])
             self.assertIn("git_source_dirty", manifest)
@@ -202,6 +246,13 @@ class ReproducibilityTest(unittest.TestCase):
         with patch.dict(os.environ, {"NLP_EMBEDDING_REVISION": "main"}):
             with self.assertRaisesRegex(ValueError, "commit SHA"):
                 BERTopicModel()
+        with patch("bertopic_model.SentenceTransformer", side_effect=OSError("model not found")) as constructor:
+            model = BERTopicModel(embedding_revision=revision)
+            with self.assertRaisesRegex(RuntimeError, f"all-MiniLM-L6-v2.*{revision}") as error:
+                model._get_sentence_model()
+            self.assertIsInstance(error.exception.__cause__, OSError)
+            self.assertEqual(constructor.call_count, 1)
+            self.assertIsNone(model._sentence_model)
 
     def test_colab_subprocess_creates_external_ten_run_archive(self):
         source = Path(__file__).resolve().parent
@@ -220,10 +271,12 @@ class ReproducibilityTest(unittest.TestCase):
             (hooks / "sitecustomize.py").write_text("""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import pandas as pd
 import kagglehub
 import pipeline
 kagglehub.dataset_download = lambda *a, **k: '/synthetic.tsv'
+ManifestPipeline = pipeline.AspectSentimentPipeline
 class FakePipeline:
     def __init__(self, output_dir):
         self.output_dir = Path(output_dir)
@@ -231,8 +284,11 @@ class FakePipeline:
     def prepare_sampled_reviews(self, filepath, sample_per_rating, random_states):
         return list(random_states)
     def run_full_pipeline(self, **kwargs):
+        from real_reviews import COMMON_ARTIFACTS, PRIMARY_ARTIFACTS
         root = self.output_dir
         seed = kwargs['prepared_data']
+        for name in PRIMARY_ARTIFACTS:
+            (root / name).write_bytes(b'placeholder')
         (root / 'dataset_manifest.json').write_text(json.dumps({
             'source': 'synthetic', 'seed': seed, 'samples_per_rating': 1000,
             'counts': {'raw': 100, 'final': 100}}))
@@ -249,6 +305,8 @@ class FakePipeline:
         associations = []
         for folder, mode, count in ((root, 'independent', 5), (root / 'matched_7', 'matched', 7)):
             folder.mkdir(parents=True, exist_ok=True)
+            for name in COMMON_ARTIFACTS:
+                (folder / name).write_bytes(b'placeholder')
             rows = pd.DataFrame([{'model': m, 'comparison_mode': mode, 'topic_count': count,
                                   'coherence': -1, 'cohort_sha256': 'shared'}
                                  for m in ('lda', 'bertopic')])
@@ -263,12 +321,32 @@ class FakePipeline:
                 frame = pd.DataFrame({'topic_id': [0], 'negative_rate_difference': [.1]})
                 frame.to_csv(folder / (model + '_rating_associations.csv'), index=False)
                 associations.append(frame.assign(model=model, comparison_mode=mode, topic_count=count))
+            manifest = ManifestPipeline.__new__(ManifestPipeline)
+            manifest.output_dir = folder
+            manifest.experiment_output_dir = root.parent
+            manifest.df = pd.DataFrame({'text': ['battery', 'screen'], 'rating': [1, 5]})
+            manifest.dataset_selection = {'source': '/synthetic.tsv', 'seed': seed}
+            manifest.analysis_cohort = {'sampled_reviews': 2, 'analyzed_reviews': 2}
+            manifest.preprocessor = SimpleNamespace(stop_words={'the'})
+            manifest.selection = {'mode': mode, 'lda': count, 'bertopic': count}
+            manifest.lda_model = SimpleNamespace(model=SimpleNamespace(num_topics=count),
+                                                  random_state=42, workers=1, training_passes=10)
+            umap = SimpleNamespace(n_neighbors=15, n_components=5, min_dist=0.0, metric='cosine')
+            model = SimpleNamespace(umap_model=umap, hdbscan_model=SimpleNamespace(n_init=10),
+                                    vectorizer_model=SimpleNamespace(stop_words='english', ngram_range=(1, 2)))
+            manifest.bertopic_model = SimpleNamespace(
+                model=model, training_num_topics=count, random_state=42,
+                embedding_model_name='all-MiniLM-L6-v2',
+                embedding_revision=pipeline.BERTopicModel().embedding_revision,
+                language='english', _sentence_model=SimpleNamespace(device='cpu'))
+            manifest.save_experiment_manifest()
         pd.concat(summaries).to_csv(root / 'independent_matched_summary.csv', index=False)
         pd.concat(associations).to_csv(root / 'independent_matched_associations.csv', index=False)
 pipeline.AspectSentimentPipeline = FakePipeline
 """)
             env = os.environ.copy()
             env["NLP_OUTPUT_DIR"] = str(output)
+            env["NLP_EMBEDDING_REVISION"] = DEFAULT_EMBEDDING_REVISION
             env["PYTHONPATH"] = os.pathsep.join((str(checkout), str(hooks)))
             env["MPLBACKEND"] = "Agg"
             import sys
@@ -281,13 +359,35 @@ pipeline.AspectSentimentPipeline = FakePipeline
             self.assertEqual(subprocess.check_output(
                 ["git", "-C", str(checkout), "status", "--porcelain"], text=True
             ), "")
+            commit = subprocess.check_output(
+                ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+            ).strip()
             from zipfile import ZipFile
             with ZipFile(output / "all_results.zip") as archive:
                 names = set(archive.namelist())
+                self.assertIsNone(archive.testzip())
                 for i in range(1, 11):
                     self.assertIn(f"run_{i:03d}/matched_7/comparison_summary.csv", names)
+                    for folder in (f"run_{i:03d}", f"run_{i:03d}/matched_7"):
+                        manifest = json.loads(archive.read(f"{folder}/experiment_manifest.json"))
+                        self.assertEqual(manifest["git_commit"], commit)
+                        self.assertFalse(manifest["git_source_dirty"])
+                        self.assertEqual(manifest["dataset"]["seed"], 41 + i)
+                        self.assertEqual(manifest["models"]["bertopic"]["embedding_revision"],
+                                         DEFAULT_EMBEDDING_REVISION)
+                        self.assertEqual(manifest["experiment_configuration_sha256"],
+                                         experiment_configuration_id(manifest))
+                        for name, digest in manifest["source_sha256"].items():
+                            self.assertEqual(digest, hashlib.sha256((checkout / name).read_bytes()).hexdigest())
                 self.assertIn("experiment_results.xlsx", names)
                 self.assertIn("repeated_paired_differences.csv", names)
+            self.assertEqual(len([p for p in output.glob("run_*") if p.is_dir()]), 10)
+            collision = subprocess.run(
+                [sys.executable, "real_reviews.py", "--runs", "10"], cwd=checkout,
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(collision.returncode, 0)
+            self.assertIn("already exists", collision.stderr)
 
 
 if __name__ == "__main__":

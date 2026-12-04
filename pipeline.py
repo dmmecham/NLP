@@ -60,7 +60,8 @@ def git_provenance(root, output_dir):
     except ValueError:
         output_relative = None
     groups = {"staged": [], "tracked_unstaged": [], "untracked_source": [],
-              "generated_artifacts": [], "ignored": [], "ignored_generated_artifacts": []}
+              "generated_artifacts": [], "ignored": [], "ignored_generated_artifacts": [],
+              "changes": []}
     entries = iter(raw.split(b"\0"))
     for entry in entries:
         if not entry:
@@ -75,18 +76,33 @@ def git_provenance(root, output_dir):
                                              or path.startswith(output_relative + "/")))):
                 groups["ignored_generated_artifacts"].append(path)
         elif code == "??":
-            if output_relative and (path.rstrip("/") == output_relative
-                                    or path.startswith(output_relative + "/")):
+            generated = bool(output_relative and (path.rstrip("/") == output_relative
+                                                  or path.startswith(output_relative + "/")))
+            groups["changes"].append({
+                "path": path, "original_path": None, "index_status": "?",
+                "worktree_status": "?", "change_types": ["untracked"],
+                "generated_artifact": generated,
+            })
+            if generated:
                 groups["generated_artifacts"].append(path)
             else:
                 groups["untracked_source"].append(path)
         else:
+            original_path = None
+            if "R" in code or "C" in code:
+                original_path = os.fsdecode(next(entries))
+            names = {"M": "modified", "A": "added", "D": "deleted",
+                     "R": "renamed", "C": "copied", "T": "type_changed",
+                     "U": "unmerged"}
+            groups["changes"].append({
+                "path": path, "original_path": original_path,
+                "index_status": code[0], "worktree_status": code[1],
+                "change_types": sorted({names[status] for status in code if status in names}),
+            })
             if code[0] != " ":
                 groups["staged"].append(path)
             if code[1] != " ":
                 groups["tracked_unstaged"].append(path)
-            if "R" in code or "C" in code:
-                next(entries)
     source_dirty = bool(groups["staged"] or groups["tracked_unstaged"] or groups["untracked_source"])
     return {
         "git_commit": commit,
@@ -99,6 +115,8 @@ def git_provenance(root, output_dir):
 def experiment_configuration_id(manifest):
     """Hash scientific inputs and settings, excluding filesystem output locations."""
     identity = {
+        "identity_schema_version": 2,
+        "git_commit": manifest.get("git_commit"),
         "source_sha256": manifest["source_sha256"],
         "python": manifest["python"], "dependencies": manifest["dependencies"],
         "dataset": {key: value for key, value in manifest["dataset"].items()
@@ -1031,6 +1049,7 @@ class AspectSentimentPipeline:
                            "negative_rating_max": 2,
                            "human_evaluation_status": "awaiting_independent_assessments"},
         }
+        manifest["experiment_configuration_schema_version"] = 2
         manifest["experiment_configuration_sha256"] = experiment_configuration_id(manifest)
         with (self.output_dir / "experiment_manifest.json").open("w", encoding="utf-8") as file:
             json.dump(manifest, file, indent=2)

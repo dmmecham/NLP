@@ -56,11 +56,18 @@ class BERTopicModel:
     def _get_sentence_model(self):
         if self._sentence_model is None:
             device = "cuda" if torch.cuda.is_available() else None
-            self._sentence_model = SentenceTransformer(
-                self.embedding_model_name,
-                device=device,
-                revision=self.embedding_revision,
-            )
+            try:
+                self._sentence_model = SentenceTransformer(
+                    self.embedding_model_name,
+                    device=device,
+                    revision=self.embedding_revision,
+                )
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Could not load sentence transformer {self.embedding_model_name!r} "
+                    f"at pinned revision {self.embedding_revision}. Check the revision, "
+                    "model cache, and Hugging Face access."
+                ) from exc
             print(f"Sentence embedding device: {self._sentence_model.device}")
 
         return self._sentence_model

@@ -1,8 +1,10 @@
 """Electronics sweep followed by multi-metric or explicitly selected models."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
+import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -15,6 +17,67 @@ from pipeline import AspectSentimentPipeline
 
 
 counts = tuple(range(5, 20, 2))
+
+COMMON_ARTIFACTS = {
+    "bertopic_aspect_sentiment.csv", "bertopic_before_coherence_audit.csv",
+    "bertopic_coherence_audit.csv", "bertopic_negative_drivers.csv",
+    "bertopic_negative_drivers.png", "bertopic_negative_review_prevalence.csv",
+    "bertopic_one_star_aspect_percentages.csv", "bertopic_positive_associations.csv",
+    "bertopic_rating_associations.csv", "bertopic_representation_comparison.csv",
+    "bertopic_topic_distribution.csv", "COMPARISON_REPORT.txt", "comparison_sentiment.png",
+    "comparison_summary.csv", "experiment_manifest.json", "human_blinding_key.csv",
+    "human_worksheet_1.csv", "human_worksheet_2.csv", "lda_aspect_sentiment.csv",
+    "lda_coherence_audit.csv", "lda_negative_drivers.csv", "lda_negative_drivers.png",
+    "lda_negative_review_prevalence.csv", "lda_one_star_aspect_percentages.csv",
+    "lda_positive_associations.csv", "lda_rating_associations.csv",
+    "lda_soft_aspect_sentiment.csv", "lda_soft_topic_distribution.csv",
+    "lda_topic_distribution.csv", "one_star_aspect_comparison.csv",
+    "representative_negative_reviews.csv", "representative_reviews.csv",
+    "topic_count_selection_policy.json", "topic_quality.json", "topic_stability.csv",
+    "topic_summary.csv",
+}
+PRIMARY_ARTIFACTS = COMMON_ARTIFACTS | {
+    "analysis_cohort.csv", "dataset_manifest.json", "coherence_comparison.csv",
+    "topic_count_sizes.csv", "topic_count_selection.csv", "topic_count_policy_comparison.csv",
+    "topic_count_threshold_selection.csv",
+} | {f"{model}_coherence_audit_{count}.csv" for model in ("lda", "bertopic") for count in counts}
+COMBINED_ARTIFACTS = {
+    "experiment_results.xlsx", "repeated_comparison_summary.csv",
+    "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv",
+    "repeated_statistical_summary.csv", "repeated_paired_differences.csv",
+    "repeated_metric_winners.csv", "repeated_topic_count_frequencies.csv",
+}
+
+
+@contextmanager
+def open_archive_artifact(root, relative):
+    """Open archive inputs without following links in their relative path."""
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        descriptors = []
+        try:
+            current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            descriptors.append(current)
+            for part in relative.parts[:-1]:
+                current = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                  dir_fd=current)
+                descriptors.append(current)
+            descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+            with os.fdopen(descriptor, "rb") as source:
+                yield source
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+    else:
+        path = root / relative
+        for parent in (path, *path.parents):
+            if parent == root:
+                break
+            if parent.is_symlink():
+                raise ValueError(f"Cannot archive symbolic link: {parent}")
+        if not path.resolve(strict=True).is_relative_to(root.resolve()):
+            raise ValueError(f"Artifact is outside output directory: {path}")
+        with path.open("rb") as source:
+            yield source
 
 
 def selected_count(name):
@@ -251,40 +314,56 @@ def export_results_spreadsheet(output_dir, run_dirs, matched_count):
 
 def export_results_archive(output_dir, run_dirs, matched_count):
     """Package the current run outputs and consolidated tables in one archive."""
+    output_dir = Path(output_dir).absolute()
+    run_dirs = [Path(directory).absolute() for directory in run_dirs]
     output = output_dir / "all_results.zip"
     if output.exists():
         raise FileExistsError(f"Results archive already exists: {output}")
-    if len(run_dirs) == 1 and run_dirs[0] == output_dir:
-        paths = [path for path in output_dir.iterdir()
-                 if path.is_file() and not path.name.startswith("repeated_")]
+    if not run_dirs or len(set(run_dirs)) != len(run_dirs):
+        raise ValueError("Archive requires distinct run directories.")
+    if matched_count is not None and (not isinstance(matched_count, int) or matched_count < 2):
+        raise ValueError("Matched topic count must be an integer of at least 2.")
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise ValueError(f"Output directory is missing or is a symbolic link: {output_dir}")
+    single = len(run_dirs) == 1 and run_dirs[0] == output_dir
+    expected = {output_dir / name for name in (
+        {"experiment_results.xlsx"} if single else COMBINED_ARTIFACTS
+    )}
+    for directory in run_dirs:
+        if not single and directory.parent != output_dir:
+            raise ValueError(f"Run directory must be directly under {output_dir}: {directory}")
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError(f"Run directory is missing or is a symbolic link: {directory}")
+        expected.update(directory / name for name in PRIMARY_ARTIFACTS)
         if matched_count is not None:
-            matched_dir = output_dir / f"matched_{matched_count}"
-            if not matched_dir.is_dir() or matched_dir.is_symlink():
+            expected.update(directory / name for name in (
+                "independent_matched_summary.csv", "independent_matched_associations.csv"
+            ))
+            matched_dir = directory / f"matched_{matched_count}"
+            if matched_dir.is_symlink() or not matched_dir.is_dir():
                 raise ValueError(f"Matched results directory is missing or is a symbolic link: {matched_dir}")
-            paths.extend(matched_dir.rglob("*"))
-    else:
-        paths = []
-        for directory in run_dirs:
-            if not directory.is_dir() or directory.is_symlink():
-                raise ValueError(f"Run directory is missing or is a symbolic link: {directory}")
-            paths.extend(directory.rglob("*"))
-        paths.extend(output_dir / name for name in (
-            "experiment_results.xlsx", "repeated_comparison_summary.csv",
-            "repeated_topic_count_metrics.csv", "repeated_topic_associations.csv",
-            "repeated_statistical_summary.csv", "repeated_paired_differences.csv",
-            "repeated_metric_winners.csv", "repeated_topic_count_frequencies.csv",
-        ))
+            expected.update(matched_dir / name for name in COMMON_ARTIFACTS)
+    for path in sorted(expected):
+        if path.is_symlink():
+            raise ValueError(f"Cannot archive symbolic link: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Required experiment artifact is missing or is not a file: {path}")
 
     with NamedTemporaryFile(dir=output_dir, suffix=".zip", delete=False) as temporary:
         temporary_path = Path(temporary.name)
     try:
         with ZipFile(temporary_path, "w", compression=ZIP_DEFLATED) as archive:
-            for path in sorted(paths):
-                if path.is_symlink():
-                    raise ValueError(f"Cannot archive symbolic link: {path}")
-                if path.is_dir():
-                    continue
-                archive.write(path, arcname=path.relative_to(output_dir))
+            for path in sorted(expected):
+                relative = path.relative_to(output_dir)
+                with open_archive_artifact(output_dir, relative) as source, \
+                        archive.open(relative.as_posix(), "w") as target:
+                    shutil.copyfileobj(source, target)
+        with ZipFile(temporary_path, "r") as archive:
+            if set(archive.namelist()) != {path.relative_to(output_dir).as_posix() for path in expected}:
+                raise ValueError("Incomplete results archive: artifact list does not match expected files.")
+            corrupt = archive.testzip()
+            if corrupt:
+                raise ValueError(f"Incomplete results archive: corrupt artifact {corrupt}.")
         os.link(temporary_path, output)
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -335,15 +414,28 @@ def main(argv=None):
             output_dir / "repeated_metric_winners.csv",
             output_dir / "repeated_topic_count_frequencies.csv",
         ]
-        existing = [path for path in [*run_dirs, *output_files] if path.exists()]
+        existing = [path for path in [*run_dirs, *output_files]
+                    if path.exists() or path.is_symlink()]
         if existing:
             raise FileExistsError(f"Repeated-run output already exists: {existing[0]}")
     workbook = output_dir / "experiment_results.xlsx"
-    if workbook.exists():
+    if workbook.exists() or workbook.is_symlink():
         raise FileExistsError(f"Experiment workbook already exists: {workbook}")
     archive = output_dir / "all_results.zip"
-    if archive.exists():
+    if archive.exists() or archive.is_symlink():
         raise FileExistsError(f"Results archive already exists: {archive}")
+    if args.runs == 1:
+        reserved = [output_dir / name for name in sorted(PRIMARY_ARTIFACTS)]
+        if matched_count is not None:
+            reserved.extend(output_dir / name for name in (
+                f"matched_{matched_count}", "independent_matched_summary.csv",
+                "independent_matched_associations.csv",
+            ))
+        existing = next((path for path in reserved if path.exists() or path.is_symlink()), None)
+        if existing is not None:
+            raise FileExistsError(
+                f"Experiment output already exists: {existing}. Use a fresh output directory."
+            )
 
     print("Fetching Amazon Electronics reviews from Kaggle...")
     reviews_path = kagglehub.dataset_download(
